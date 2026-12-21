@@ -26,9 +26,16 @@ void applog(const char *fmt, ...);
 
 static HWND    g_notify;
 static HANDLE  g_wake;
-static wchar_t g_status[96] = L"Updates: not checked yet";
+static wchar_t g_status[96] = L"Updates install automatically";
 static wchar_t g_new_version[32];
-static volatile LONG g_ready;     /* an update is installed and waiting for a restart */
+static volatile LONG g_ready;
+static volatile LONG g_phase = UPD_IDLE;
+static volatile LONG g_progress;          /* 0..100 while downloading */
+static volatile LONG g_track;             /* 1 while the big file downloads, for progress */
+
+UpdPhase updater_phase(void) { return (UpdPhase)g_phase; }
+int updater_progress(void) { return (int)g_progress; }
+static void set_phase(UpdPhase p) { InterlockedExchange(&g_phase, p); }     /* an update is installed and waiting for a restart */
 
 bool updater_update_ready(void) { return g_ready != 0; }
 
@@ -70,6 +77,8 @@ static bool http_get(const wchar_t *url, Buf *out)
             DWORD code = 0, sz = sizeof(code);
             WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &code, &sz, NULL);
             if (code == 200) {
+                DWORD total = 0, tsz = sizeof(total);
+                if (!WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, NULL, &total, &tsz, NULL)) total = 0;
                 DWORD cap = 64 * 1024;
                 out->data = (char *)malloc(cap + 1);
                 ok = out->data != NULL;
@@ -86,6 +95,7 @@ static bool http_get(const wchar_t *url, Buf *out)
                     }
                     if (!WinHttpReadData(r, out->data + out->len, avail, &got)) { ok = false; break; }
                     out->len += got;
+                    if (g_track && total) InterlockedExchange(&g_progress, (LONG)((ULONGLONG)out->len * 100 / total));
                 }
                 if (ok) out->data[out->len] = 0;
             } else {
@@ -318,25 +328,29 @@ static void check_once(void)
     static const int mine[3] = { APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH };
     if (g_ready) {   /* already installed; nothing to do until the app restarts */
         set_status(L"Update %ls ready: installs when you're not playing", g_new_version);
+        set_phase(UPD_READY);
         return;
     }
     Buf rel;
     if (!http_get(L"https://api.github.com/repos/" UPDATE_OWNER L"/" UPDATE_REPO L"/releases/latest", &rel)) {
-        set_status(L"Updates: couldn't reach GitHub, will retry", NULL);
+        set_status(L"Couldn't reach GitHub. Check your internet, it will retry", NULL);
+        set_phase(UPD_FAILED);
         return;
     }
     char tag[64];
     int theirs[3];
     if (!json_string_after(rel.data, "tag_name", tag, sizeof(tag)) || !parse_version(tag, theirs)) {
         free(rel.data);
-        set_status(L"Updates: no release found", NULL);
+        set_status(L"No releases found yet", NULL);
+        set_phase(UPD_UPTODATE);
         return;
     }
     wchar_t wtag[64];
     MultiByteToWideChar(CP_UTF8, 0, tag[0] == 'v' || tag[0] == 'V' ? tag + 1 : tag, -1, wtag, 64);
     if (cmp_version(theirs, mine) <= 0) {
         free(rel.data);
-        set_status(L"Up to date (version %ls)", L"" APP_VERSION_STR_W);
+        set_status(L"You're up to date (version %ls)", L"" APP_VERSION_STR_W);
+        set_phase(UPD_UPTODATE);
         return;
     }
     applog("Update: %s is available (we are %s)", tag, APP_VERSION_STR);
@@ -357,7 +371,13 @@ static void check_once(void)
         }
         if (!find_asset(rel.data, sumname, sumurl, 1024)) { ok = false; break; }   /* never install unverified */
         Buf f, sum;
-        if (!http_get(url, &f)) { ok = false; break; }
+        set_status(L"Downloading version %ls...", wtag);
+        InterlockedExchange(&g_progress, 0);
+        set_phase(UPD_DOWNLOADING);
+        InterlockedExchange(&g_track, 1);
+        bool got = http_get(url, &f);
+        InterlockedExchange(&g_track, 0);
+        if (!got) { ok = false; break; }
         if (!http_get(sumurl, &sum)) { free(f.data); ok = false; break; }
         bool match = hash_matches(&f, &sum);
         free(sum.data);
@@ -372,14 +392,17 @@ static void check_once(void)
     }
     free(rel.data);
 
+    if (ok) { set_status(L"Installing version %ls...", wtag); set_phase(UPD_INSTALLING); }
     if (ok && (count == 0 || swap_in(names, files, count))) {
         wcsncpy(g_new_version, wtag, 31);
         InterlockedExchange(&g_ready, 1);
         applog("Update: installed %ls, will restart when the controller is idle", wtag);
         set_status(L"Update %ls ready: installs when you're not playing", wtag);
+        set_phase(UPD_READY);
         PostMessageW(g_notify, WM_APP_UPDATE_READY, (WPARAM)g_new_version, 0);
     } else {
-        set_status(L"Updates: version %ls found but couldn't install, will retry", wtag);
+        set_status(L"Version %ls found but couldn't install. It will retry", wtag);
+        set_phase(UPD_FAILED);
     }
     for (int i = 0; i < count; i++) free(files[i].data);
 }
@@ -390,7 +413,7 @@ static DWORD WINAPI worker(LPVOID arg)
     DWORD wait = CHECK_FIRST_DELAY_MS;
     for (;;) {
         WaitForSingleObject(g_wake, wait);
-        if (!g_ready) set_status(L"Checking for updates...", NULL);
+        if (!g_ready) { set_status(L"Checking for updates...", NULL); set_phase(UPD_CHECKING); }
         check_once();
         wait = CHECK_INTERVAL_MS;
     }

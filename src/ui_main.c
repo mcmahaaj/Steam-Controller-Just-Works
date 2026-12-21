@@ -12,6 +12,7 @@
 #include <math.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include "updater.h"
 
 #define TIMER_LIVE   1
 
@@ -33,7 +34,9 @@ static int       g_pad_mode;
 static bool      g_autostart_on;
 static bool      g_update_ready;
 static wchar_t   g_update_text[128];
-static ULONGLONG g_rumble_flash;      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
+static ULONGLONG g_rumble_flash;
+static ULONGLONG g_check_clicked;     /* keep "Checking..." up for a moment so people see it happen */
+static int       g_upd_phase, g_upd_progress;      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
 
 /* ------------------------------------------------------------------ palette (ARGB) */
 
@@ -486,6 +489,11 @@ static void set_hit(int id, float x, float y, float w, float h)
 
 static void ui_button(int id, float x, float y, float w, float h, const wchar_t *t, bool primary)
 {
+    if (id == HIT_NONE) {   /* busy: shown, but not clickable */
+        rr(x, y, w, h, 8, A(255, 0x24272E), C_KEY_EDGE);
+        text(x, y, w, h, t, f_body, C_DIM, AL_CENTER);
+        return;
+    }
     set_hit(id, x, y, w, h);
     bool hov = g_hover == id, prs = g_press == id && hov;
     ARGB top, bot, edge, fg = C_TEXT;
@@ -497,6 +505,66 @@ static void ui_button(int id, float x, float y, float w, float h, const wchar_t 
     stroke_path(p, edge, 1.0f);
     GdipDeletePath(p);
     text(x, y + (prs ? 1 : 0), w, h, t, f_body, fg, AL_CENTER);
+}
+
+static void spinner(float cx, float cy, float r)
+{
+    GpPen *pen; GdipCreatePen1(C_ACCENT_HI, 2.2f, UnitPixel, &pen);
+    GdipSetPenStartCap(pen, LineCapRound); GdipSetPenEndCap(pen, LineCapRound);
+    float a = (float)(GetTickCount64() % 900) * 360.0f / 900.0f;
+    GdipDrawArc(G, pen, cx - r, cy - r, 2 * r, 2 * r, a, 260);
+    GdipDeletePen(pen);
+}
+
+/* The update row: shows each step (checking, downloading, installing) and
+   ends in a clear result with the one button that makes sense next. */
+static void draw_update_area(float x, float y, float w, float h)
+{
+    const float bw = 150, tx = x, tw = w - bw - 12;
+    const float bx = x + w - bw;
+    int ph = g_upd_phase;
+    if (g_check_clicked && GetTickCount64() - g_check_clicked < 900 && (ph == UPD_UPTODATE || ph == UPD_FAILED || ph == UPD_IDLE))
+        ph = UPD_CHECKING;
+    switch (ph) {
+    case UPD_CHECKING:
+    case UPD_INSTALLING: {
+        const wchar_t *t = ph == UPD_CHECKING ? L"Checking for updates..." : g_update_text;
+        float tl = text_width(t, f_small);
+        spinner(tx + tw - tl - 14, y + h / 2, 7);
+        text(tx, y, tw, h, t, f_small, C_TEXT2, AL_RIGHT);
+        ui_button(HIT_NONE, bx, y, bw, h, ph == UPD_CHECKING ? L"Checking..." : L"Installing...", false);
+        break;
+    }
+    case UPD_DOWNLOADING: {
+        wchar_t t[160];
+        swprintf(t, 160, L"%ls  %d%%", g_update_text, g_upd_progress);
+        text(tx, y - 5, tw, h, t, f_small, C_TEXT2, AL_RIGHT);
+        float pw = 180, px = tx + tw - pw, py = y + h - 9;
+        rr(px, py, pw, 5, 2.5f, A(255, 0x2A2E36), 0);
+        if (g_upd_progress > 0) rr(px, py, pw * g_upd_progress / 100.0f, 5, 2.5f, C_ACCENT, 0);
+        ui_button(HIT_NONE, bx, y, bw, h, L"Downloading...", false);
+        break;
+    }
+    case UPD_READY:
+        text(tx, y, tw, h, g_update_text, f_small, C_ACCENT_HI, AL_RIGHT);
+        ui_button(HIT_UPDATES, bx, y, bw, h, L"Install now", true);
+        break;
+    case UPD_UPTODATE: {
+        float tl = text_width(g_update_text, f_small);
+        text(tx + tw - tl - 20, y, 16, h, L"\x2714", f_small, C_GREEN, AL_CENTER);
+        text(tx, y, tw, h, g_update_text, f_small, C_TEXT2, AL_RIGHT);
+        ui_button(HIT_UPDATES, bx, y, bw, h, L"Check again", false);
+        break;
+    }
+    case UPD_FAILED:
+        text(tx, y, tw, h, g_update_text, f_small, A(255, 0xFFB32E), AL_RIGHT);
+        ui_button(HIT_UPDATES, bx, y, bw, h, L"Try again", false);
+        break;
+    default:
+        text(tx, y, tw, h, L"Updates install automatically", f_small, C_DIM, AL_RIGHT);
+        ui_button(HIT_UPDATES, bx, y, bw, h, L"Check for updates", false);
+        break;
+    }
 }
 
 static void draw_settings(float y)
@@ -546,9 +614,7 @@ static void draw_settings(float y)
     circle(kx, ty + th / 2, th / 2 - 3, C_WHITE, 0);
     text(tx + tw + 10, r2, 160, 34, L"Start with Windows", f_body, g_hover == HIT_AUTOSTART ? C_TEXT : C_TEXT2, AL_LEFT);
 
-    float bw = 150;
-    text(L + 215, r2, Wd - 215 - 20 - bw - 12, 34, g_update_text, f_small, g_update_ready ? C_ACCENT_HI : C_DIM, AL_RIGHT);
-    ui_button(HIT_UPDATES, L + Wd - 20 - bw, r2, bw, 34, g_update_ready ? L"Restart to update" : L"Check for updates", g_update_ready);
+    draw_update_area(L + 215, r2, Wd - 215 - 20, 34);
 }
 
 /* ------------------------------------------------------------------ paint */
@@ -615,6 +681,8 @@ static void refresh_settings(void)
     g_pad_mode = app_pad_mode();
     g_autostart_on = app_autostart();
     g_update_ready = app_update_ready();
+    g_upd_phase = updater_phase();
+    g_upd_progress = updater_progress();
     wcsncpy(g_update_text, app_update_status(), 127);
     g_update_text[127] = 0;
 }
@@ -631,11 +699,12 @@ static void activate(int id)
     case HIT_AUTOSTART: app_set_autostart(!app_autostart()); break;
     case HIT_UPDATES:
         checking = !app_update_ready();
+        if (checking) g_check_clicked = GetTickCount64();
         app_check_updates();
         break;
     }
     refresh_settings();
-    if (checking) wcscpy(g_update_text, L"Checking for updates...");
+    if (checking) g_upd_phase = UPD_CHECKING;
     InvalidateRect(g_win, NULL, FALSE);
 }
 
@@ -651,11 +720,16 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             bool dirty = memcmp(&ls, &g_live, sizeof(ls)) != 0;
             g_live = ls;
             static int tick;
-            if (++tick % 15 == 0) {
+            int ph = updater_phase();
+            bool busy = ph == UPD_CHECKING || ph == UPD_DOWNLOADING || ph == UPD_INSTALLING ||
+                        (g_check_clicked && GetTickCount64() - g_check_clicked < 1000);
+            if (busy) dirty = true;    /* animate the spinner / progress bar */
+            if (busy || ph != g_upd_phase || updater_progress() != g_upd_progress || ++tick % 15 == 0) {
                 int pm = g_pad_mode; bool as = g_autostart_on, ur = g_update_ready;
                 wchar_t ut[128]; wcscpy(ut, g_update_text);
                 refresh_settings();
                 if (pm != g_pad_mode || as != g_autostart_on || ur != g_update_ready || wcscmp(ut, g_update_text)) dirty = true;
+                if (!busy) g_check_clicked = 0;
             }
             if (g_rumble_flash && GetTickCount64() - g_rumble_flash > 600) { g_rumble_flash = 0; dirty = true; }
             if (dirty) InvalidateRect(h, NULL, FALSE);
