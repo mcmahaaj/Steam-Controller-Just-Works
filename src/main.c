@@ -511,7 +511,7 @@ static void update_pad(Pad *p)
     bool game = g_pad_mode == 2 || (g_pad_mode == 0 && g_game_front);
     int pressed = mapping_apply(p, &r, g_steam_game_front, game);   /* Steam Input has Steam games */
     p->last_out = r;
-    if (pressed >= 0) ui_mapping_focus_source(pressed);
+    if (pressed >= 0) ui_main_focus_source(pressed);
 
     if (!p->have_last || memcmp(&r, &p->last, sizeof(r)) != 0) {
         g_last_pad_input = SDL_GetTicks();
@@ -580,7 +580,7 @@ void app_set_pad_mode(int m)
 }
 bool app_autostart(void) { return autostart_enabled(); }
 void app_set_autostart(bool on) { autostart_set(on); }
-void app_open_mapping(void) { ui_open_mapping(g_inst); }
+void app_open_mapping(void) { ui_main_open_mapping(g_inst); }
 const wchar_t *app_update_status(void) { return updater_status(); }
 bool app_update_ready(void) { return updater_update_ready(); }
 static bool g_reopen_window;
@@ -711,7 +711,7 @@ static void show_menu(void)
         SetMenuDefaultItem(m, ID_FIX_DRIVER, FALSE);
     }
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, ID_MAPPING, L"Change button mapping...");
+    AppendMenuW(m, MF_STRING, ID_MAPPING, L"Change buttons...");
     if (g_vigem_ok) SetMenuDefaultItem(m, ID_MAPPING, FALSE);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
@@ -738,7 +738,7 @@ static void show_menu(void)
         g_opt_pause_steam = !g_opt_pause_steam;
         reg_set(L"LetSteamHandleSteamGames", g_opt_pause_steam);
         break;
-    case ID_MAPPING: ui_open_mapping(g_inst); break;
+    case ID_MAPPING: ui_main_open_mapping(g_inst); break;
     case ID_TEST: ui_main_open(g_inst); break;
     case ID_CHECK_UPDATES:
         /* show it happening: open the window, where the update row walks through each step */
@@ -971,7 +971,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) g_quit = true;
-            if (ui_is_dialog_message(&msg) || ui_main_dialog_message(&msg)) continue;
+            if (ui_main_dialog_message(&msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

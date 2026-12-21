@@ -14,11 +14,13 @@ Tray icon: green = working, grey = waiting for a controller, red dot = click it 
 yellow dot = resting because Steamless Controller / OpenSteamController is also running.
 
 ## Button mapping
-Right-click the tray icon → **Change button mapping...**. Every button, trigger, back button,
+Open the window (left-click the tray icon) and click any part of the controller picture,
+or click **Change buttons**. Every button, trigger, back button,
 the Steam and "..." buttons, both sticks and both trackpads can be set to an Xbox button,
 a key, a mouse click, scrolling, media keys or a shortcut (Game Bar, screenshot, Alt+Tab...).
 Sticks and trackpads can be an Xbox stick, D-pad, mouse, scroll, WASD or arrow keys.
-Press a button on the controller to jump to its setting.
+While the panel is open, press a button on the controller to pick it. Changes save instantly;
+parts you changed get a blue dot.
 
 Defaults: back buttons L4/R4/L5/R5 = A/B/X/Y, "..." = Guide, right trackpad = mouse,
 right pad click = left click, left pad click = right click, left trackpad = scroll.

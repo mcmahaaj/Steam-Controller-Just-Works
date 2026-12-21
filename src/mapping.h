@@ -118,8 +118,6 @@ bool ui_main_dialog_message(MSG *msg);
 /* main.c: call after g_map changes so held keys get released */
 void app_mapping_changed(void);
 
-/* mapping window (ui.c) */
-void ui_open_mapping(HINSTANCE inst);
-bool ui_mapping_is_open(void);
-void ui_mapping_focus_source(int src);
-bool ui_is_dialog_message(MSG *msg);
+/* remapping lives in the main window too */
+void ui_main_open_mapping(HINSTANCE inst);
+void ui_main_focus_source(int src);
