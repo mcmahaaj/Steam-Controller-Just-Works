@@ -20,6 +20,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <objbase.h>
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -876,6 +878,42 @@ static void refresh_icons_once(void)
     }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
+    /* Shortcuts pointing at us (pinned taskbar, Start menu, desktop): re-save each one
+       with its icon set to our exe. Rewriting the .lnk makes Windows drop the stale
+       cached icon (the jump list and Start menu use those). */
+    static const int folders[] = { CSIDL_APPDATA, CSIDL_PROGRAMS, CSIDL_DESKTOPDIRECTORY };
+    static const wchar_t *subs[] = { L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar", L"", L"" };
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (int f = 0; f < 3; f++) {
+        wchar_t dir[MAX_PATH], pat[MAX_PATH];
+        if (FAILED(SHGetFolderPathW(NULL, folders[f], NULL, 0, dir))) continue;
+        wcscat(dir, subs[f]);
+        swprintf(pat, MAX_PATH, L"%ls\\*.lnk", dir);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            wchar_t lnk[MAX_PATH], target[MAX_PATH] = L"";
+            swprintf(lnk, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+            IShellLinkW *sl = NULL;
+            if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) continue;
+            IPersistFile *pf = NULL;
+            if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
+                if (SUCCEEDED(pf->lpVtbl->Load(pf, lnk, STGM_READWRITE)) &&
+                    SUCCEEDED(sl->lpVtbl->GetPath(sl, target, MAX_PATH, NULL, 0)) && !_wcsicmp(target, exe)) {
+                    sl->lpVtbl->SetIconLocation(sl, exe, 0);
+                    if (SUCCEEDED(pf->lpVtbl->Save(pf, lnk, TRUE))) {
+                        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, lnk, NULL);
+                        applog("Refreshed shortcut icon: %ls", fd.cFileName);
+                    }
+                }
+                pf->lpVtbl->Release(pf);
+            }
+            sl->lpVtbl->Release(sl);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, exe, NULL);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     HKEY k;
