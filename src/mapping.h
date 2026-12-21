@@ -107,7 +107,8 @@ bool app_autostart(void);
 void app_set_autostart(bool on);
 void app_open_mapping(void);
 const wchar_t *app_update_status(void);
-void app_check_updates(void);
+void app_check_updates(void);   /* or restarts, if an update is ready */
+bool app_update_ready(void);
 
 /* main window (ui_main.c) */
 void ui_main_open(HINSTANCE inst);

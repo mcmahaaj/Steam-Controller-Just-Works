@@ -22,7 +22,7 @@
 #define DIAG_H       300
 #define CTRL_TOP     (DIAG_TOP + DIAG_H + 12)
 
-static HWND  g_win, g_padmode, g_autostart, g_updtext;
+static HWND  g_win, g_padmode, g_autostart, g_updtext, g_updbtn;
 static HFONT g_font, g_big, g_small;
 static int   g_dpi = 96;
 static LiveState g_live;
@@ -234,7 +234,7 @@ static void build(void)
     g_autostart = make(L"BUTTON", L"Start with Windows", BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 200, 24, ID_AUTOSTART);
     SendMessageW(g_autostart, BM_SETCHECK, app_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
     g_updtext = make(L"STATIC", app_update_status(), SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 230, y, 300, 24, -1);
-    make(L"BUTTON", L"Check for updates", BS_PUSHBUTTON | WS_TABSTOP, 540, y - 2, 120, 28, ID_UPDATES);
+    g_updbtn = make(L"BUTTON", app_update_ready() ? L"Restart now" : L"Check for updates", BS_PUSHBUTTON | WS_TABSTOP, 540, y - 2, 120, 28, ID_UPDATES);
 
     y += 40;
     wchar_t ver[64];
@@ -265,7 +265,10 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(h, &r, FALSE);
             }
             static int tick;
-            if (++tick % 15 == 0) SetWindowTextW(g_updtext, app_update_status());
+            if (++tick % 15 == 0) {
+                SetWindowTextW(g_updtext, app_update_status());
+                SetWindowTextW(g_updbtn, app_update_ready() ? L"Restart now" : L"Check for updates");
+            }
         }
         return 0;
     case WM_COMMAND:
@@ -276,7 +279,10 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_RUMBLE:    app_rumble_test(); break;
         case ID_MAPPING:   app_open_mapping(); break;
         case ID_AUTOSTART: app_set_autostart(SendMessageW(g_autostart, BM_GETCHECK, 0, 0) == BST_CHECKED); break;
-        case ID_UPDATES:   app_check_updates(); SetWindowTextW(g_updtext, L"Checking for updates..."); break;
+        case ID_UPDATES:
+            if (!app_update_ready()) SetWindowTextW(g_updtext, L"Checking for updates...");
+            app_check_updates();
+            break;
         case ID_CLOSE: case IDCANCEL: DestroyWindow(h); break;
         }
         return 0;

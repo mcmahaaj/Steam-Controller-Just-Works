@@ -76,6 +76,7 @@ static Uint64        g_no_pad_since;
 static bool          g_hint_shown;
 enum { HW_PUCK = 1, HW_USB = 2, HW_BT = 4 };
 static bool          g_restart_for_update;
+static Uint64        g_last_pad_input;     /* SDL ticks of the last change in what a controller sends */
 static HANDLE       g_mutex;
 static bool          g_game_front;      /* a fullscreen app (probably a game) is in front */
 static int           g_pad_mode;        /* trackpads: 0 smart, 1 always mouse, 2 always controller */
@@ -502,6 +503,7 @@ static void update_pad(Pad *p)
     if (pressed >= 0) ui_mapping_focus_source(pressed);
 
     if (!p->have_last || memcmp(&r, &p->last, sizeof(r)) != 0) {
+        g_last_pad_input = SDL_GetTicks();
         VIGEM_ERROR e = vigem_target_x360_update(g_vigem, p->target, r);
         if (VIGEM_SUCCESS(e)) { p->last = r; p->have_last = true; }
     }
@@ -569,7 +571,24 @@ bool app_autostart(void) { return autostart_enabled(); }
 void app_set_autostart(bool on) { autostart_set(on); }
 void app_open_mapping(void) { ui_open_mapping(g_inst); }
 const wchar_t *app_update_status(void) { return updater_status(); }
-void app_check_updates(void) { updater_check_now(); }
+bool app_update_ready(void) { return updater_update_ready(); }
+static void restart_for_update(void) { g_restart_for_update = true; g_quit = true; }
+/* "Check for updates" turns into "Restart now" once an update is waiting. */
+void app_check_updates(void) { if (updater_update_ready()) restart_for_update(); else updater_check_now(); }
+
+/* A downloaded update restarts the app when that can't interrupt anything:
+   no controller connected, or nobody has touched the controller, mouse or
+   keyboard for a minute and no game is in front. */
+static bool idle_enough_to_restart(void)
+{
+    if (pad_count() == 0) return true;
+    if (g_game_front || g_steam_game_front) return false;
+    Uint64 now = SDL_GetTicks();
+    if (now - g_last_pad_input < 60000) return false;
+    LASTINPUTINFO li = { sizeof(li) };
+    if (GetLastInputInfo(&li) && GetTickCount() - li.dwTime < 60000) return false;
+    return true;
+}
 
 /* ------------------------------------------------- Steam / Steamless check */
 
@@ -690,7 +709,7 @@ static void show_menu(void)
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open troubleshooting log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_UPDATE_STATUS, updater_status());
-    AppendMenuW(m, MF_STRING, ID_CHECK_UPDATES, L"Check for updates now");
+    AppendMenuW(m, MF_STRING, ID_CHECK_UPDATES, updater_update_ready() ? L"Restart now to finish the update" : L"Check for updates now");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit");
 
@@ -709,7 +728,7 @@ static void show_menu(void)
         break;
     case ID_MAPPING: ui_open_mapping(g_inst); break;
     case ID_TEST: ui_main_open(g_inst); break;
-    case ID_CHECK_UPDATES: updater_check_now(); break;
+    case ID_CHECK_UPDATES: app_check_updates(); break;
     case ID_LOG:  ShellExecuteW(NULL, L"open", g_log_path, NULL, NULL, SW_SHOWNORMAL); break;
     case ID_QUIT: g_quit = true; break;
     }
@@ -759,7 +778,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             } else {
                 g_no_pad_since = 0;
             }
-            if (g_update_pending && pad_count() == 0) { g_restart_for_update = true; g_quit = true; }
+            if (g_update_pending && idle_enough_to_restart()) {
+                applog("Update: restarting now (controller idle)");
+                restart_for_update();
+            }
             tray_update();
         } else if (wp == TIMER_FOREGROUND) {
             QUERY_USER_NOTIFICATION_STATE qs;
