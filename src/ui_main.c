@@ -18,11 +18,12 @@
 
 /* layout in 96-dpi units */
 #define W_CLIENT     760
-#define H_CLIENT     686
+#define H_CLIENT     708
 
 /* clickable things */
 enum { HIT_NONE, HIT_SEG0, HIT_SEG1, HIT_SEG2, HIT_RUMBLE, HIT_MAPPING, HIT_AUTOSTART, HIT_UPDATES,
-       HIT_PART, HIT_TAB, HIT_CHIP, HIT_SUB, HIT_PICK, HIT_CAPTURE, HIT_SHEET_DONE, HIT_SHEET_RESET, HIT_SHEET_RESETALL };
+       HIT_PART, HIT_TAB, HIT_CHIP, HIT_SUB, HIT_PICK, HIT_CAPTURE, HIT_SHEET_DONE, HIT_SHEET_RESET, HIT_SHEET_RESETALL,
+       HIT_RESET_ASK, HIT_RESET_YES, HIT_RESET_NO };
 #define KEY(id, arg) (((id) << 12) | ((arg) & 0xFFF))   /* one int per clickable thing */
 
 typedef struct { int key; float x, y, w, h; } Hit;
@@ -41,7 +42,8 @@ static bool      g_update_ready;
 static wchar_t   g_update_text[128];
 static ULONGLONG g_rumble_flash;
 static ULONGLONG g_check_clicked;     /* keep "Checking..." up for a moment so people see it happen */
-static int       g_upd_phase, g_upd_progress;      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
+static int       g_upd_phase, g_upd_progress;
+static int       g_confirm_reset;      /* 0 no, 1 = asking from the main screen, 2 = asking in the buttons panel */      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
 
 /* ------------------------------------------------------------------ palette (ARGB) */
 
@@ -816,6 +818,23 @@ static void flow_chip(Flow *f, int id, int arg, const wchar_t *t, bool sel, floa
     f->x += chip(id, arg, f->x, f->y, t, sel, minw) + 6;
 }
 
+/* "Are you sure?" for resetting everything: a sentence and two buttons, in place */
+static void confirm_bar(float x, float y, const wchar_t *question)
+{
+    float qw = text_width(question, f_body);
+    text(x, y, qw + 4, 30, question, f_body, C_TEXT, AL_LEFT);
+    ui_button(HIT_RESET_NO, x + qw + 14, y, 80, 30, L"Cancel", false);
+    /* the destructive one: red */
+    bool hov = g_hover == KEY(HIT_RESET_YES, 0);
+    float bx = x + qw + 14 + 88;
+    add_hit(HIT_RESET_YES, 0, bx, y, 130, 30);
+    GpPath *p = rr_path(bx, y, 130, 30, 8);
+    fill_path_vgrad(p, y, y + 30, hov ? A(255, 0xFF6B6F) : A(255, 0xF0525A), A(255, 0xC93A42));
+    stroke_path(p, A(255, 0xFF8A8E), 1.0f);
+    GdipDeletePath(p);
+    text(bx, y, 130, 30, L"Yes, reset all", f_body, C_WHITE, AL_CENTER);
+}
+
 static void draw_sheet(float y)
 {
     const float L = 24, Wd = W_CLIENT - 48, H = H_CLIENT - y - 12;
@@ -840,7 +859,8 @@ static void draw_sheet(float y)
                 swprintf(b2, 160, L"%ls \x2192 %ls", g_sources[s].label, short_label(mapping_target(s), b1, 64));
                 flow_chip(&f, HIT_PICK, s, b2, false, 0);
             }
-            ui_button(HIT_SHEET_RESETALL, x0, y + H - 46, 190, 32, L"Reset all to default", false);
+            if (g_confirm_reset == 2) confirm_bar(x0, y + H - 46, L"Reset every button to its default?");
+            else ui_button(HIT_SHEET_RESETALL, x0, y + H - 46, 190, 32, L"Reset all buttons to default", false);
         } else {
             text(x0, ry, 600, 20, L"Everything is on its default right now.", f_small, C_DIM, AL_LEFT);
         }
@@ -994,9 +1014,19 @@ static void paint(HWND h)
     }
 
     if (!g_sheet) {
-    wchar_t ver[64];
-    swprintf(ver, 64, L"Version %ls", APP_VERSION_STR_W);
-    text(0, 664, W_CLIENT - 26, 16, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
+        wchar_t ver[64];
+        swprintf(ver, 64, L"Version %ls", APP_VERSION_STR_W);
+        text(0, 674, W_CLIENT - 26, 22, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
+        if (g_confirm_reset == 1) {
+            confirm_bar(28, 668, L"Reset every button and setting to default?");
+        } else {
+            const wchar_t *t = L"Reset all settings to default";
+            float w = text_width(t, f_small) + 8;
+            bool hov = g_hover == KEY(HIT_RESET_ASK, 0);
+            add_hit(HIT_RESET_ASK, 0, 40, 674, w, 22);
+            text(40, 674, w, 22, t, f_small, hov ? C_TEXT : C_DIM, AL_LEFT);
+            if (hov) rr(44, 692, w - 8, 1, 0, C_DIM, 0);
+        }
     }
 
     GdipDeleteGraphics(G);
@@ -1036,6 +1066,7 @@ static void activate(int key)
     bool checking = false;
     int id = key >> 12, arg = key & 0xFFF;
     if (id != HIT_CAPTURE) { g_capture = false; g_key_unknown = false; }
+    if (id != HIT_RESET_YES && id != HIT_RESET_NO && id != HIT_RESET_ASK && id != HIT_SHEET_RESETALL) g_confirm_reset = 0;
     switch (id) {
     case HIT_PART: {
         const Part *pt = &PARTS[arg];
@@ -1049,7 +1080,17 @@ static void activate(int key)
     case HIT_CAPTURE: g_capture = !g_capture; g_key_unknown = false; break;
     case HIT_SHEET_DONE: g_sheet = false; break;
     case HIT_SHEET_RESET: if (g_sel >= 0) assign(g_sel, default_target(g_sel)); break;
-    case HIT_SHEET_RESETALL: mapping_reset(); mapping_save(); app_mapping_changed(); break;
+    case HIT_SHEET_RESETALL: g_confirm_reset = 2; break;      /* asks first */
+    case HIT_RESET_ASK:      g_confirm_reset = 1; break;
+    case HIT_RESET_NO:       g_confirm_reset = 0; break;
+    case HIT_RESET_YES:
+        mapping_reset(); mapping_save(); app_mapping_changed();
+        if (g_confirm_reset == 1) {           /* from the main screen: every setting, not just buttons */
+            app_set_pad_mode(0);
+            app_set_autostart(true);
+        }
+        g_confirm_reset = 0;
+        break;
     case HIT_SEG0: case HIT_SEG1: case HIT_SEG2:
         app_set_pad_mode(id - HIT_SEG0);
         break;
@@ -1215,6 +1256,11 @@ void ui_main_open(HINSTANCE inst)
     g_win = CreateWindowExW(0, L"SCJustWorksMain", L"Steam Controller Just Works", style,
                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
     dark_title_bar(g_win);
+    /* set both icon sizes explicitly so the taskbar shows the blue badge */
+    SendMessageW(g_win, WM_SETICON, ICON_BIG, (LPARAM)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+    SendMessageW(g_win, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
     g_dpi = (int)GetDpiForWindow(g_win);
     if (g_dpi <= 0) g_dpi = 96;
     g_scale = g_dpi / 96.0f;
