@@ -70,8 +70,14 @@ static bool          g_quit;
 static bool          g_timer_hi;
 static bool          g_steam_game_front;
 static bool          g_update_pending;
+static int           g_hw;              /* what Valve hardware is plugged in, see HW_* */
+static Uint64        g_no_pad_since;
+static bool          g_hint_shown;
+enum { HW_PUCK = 1, HW_USB = 2, HW_BT = 4 };
 static bool          g_restart_for_update;
 static HANDLE       g_mutex;
+
+static void open_all(void);
 
 /* ------------------------------------------------------------------ log */
 
@@ -86,7 +92,7 @@ void applog(const char *fmt, ...)
     fclose(f);
 }
 
-static void init_paths(void)
+static void init_paths(bool fresh_log)
 {
     GetModuleFileNameW(NULL, g_exe_dir, MAX_PATH);
     wchar_t *slash = wcsrchr(g_exe_dir, L'\\');
@@ -99,8 +105,7 @@ static void init_paths(void)
     CreateDirectoryW(g_log_path, NULL);
     wcscat(g_log_path, L"\\log.txt");
     /* start a fresh log each run so it never grows without bound */
-    FILE *f = _wfopen(g_log_path, L"w");
-    if (f) fclose(f);
+    if (fresh_log) { FILE *f = _wfopen(g_log_path, L"w"); if (f) fclose(f); }
 }
 
 /* ------------------------------------------------------------- settings */
@@ -172,7 +177,15 @@ static void status_text(wchar_t *buf, size_t n)
     if (!g_vigem_ok) { swprintf(buf, n, L"Setup not finished: controller driver missing"); return; }
     if (g_paused)    { swprintf(buf, n, L"Resting: %ls", g_pause_reason); return; }
     int c = pad_count();
-    if (c == 0)      { swprintf(buf, n, L"Waiting for a Steam Controller..."); return; }
+    if (c == 0) {
+        if (g_hw & HW_PUCK)
+            swprintf(buf, n, L"Puck found: turn on your controller (press the Steam button)");
+        else if (g_hw & (HW_USB | HW_BT))
+            swprintf(buf, n, L"Controller found, connecting...");
+        else
+            swprintf(buf, n, L"Turn on your Steam Controller or plug it in");
+        return;
+    }
     Pad *first = NULL;
     for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) { first = &g_pads[i]; break; }
     if (c == 1) swprintf(buf, n, L"Working: Steam Controller (%ls)", conn_name(first));
@@ -190,6 +203,19 @@ static void battery_text(wchar_t *buf, size_t n)
             swprintf(buf, n, L"Battery: %d%%%ls", pct, ps == SDL_POWERSTATE_CHARGING ? L" (charging)" : L"");
         return;
     }
+}
+
+static void detect_hardware(void)
+{
+    int hw = 0;
+    SDL_hid_device_info *list = SDL_hid_enumerate(VALVE_VID, 0);
+    for (SDL_hid_device_info *d = list; d; d = d->next) {
+        if (d->product_id == 0x1304 || d->product_id == 0x1305) hw |= HW_PUCK;
+        else if (d->product_id == 0x1302) hw |= HW_USB;
+        else if (d->product_id == 0x1303) hw |= HW_BT;
+    }
+    SDL_hid_free_enumeration(list);
+    g_hw = hw;
 }
 
 static void tray_update(void)
@@ -246,32 +272,140 @@ static void vigem_try_connect(void)
         static VIGEM_ERROR last;
         if (e != last) applog("ViGEmBus connect failed: 0x%08X", (unsigned)e);
         last = e;
+        vigem_free(g_vigem);
+        g_vigem = NULL;
     }
+}
+
+/* ------------------------------------------------- driver install (elevated) */
+
+static bool driver_works(void)
+{
+    PVIGEM_CLIENT c = vigem_alloc();
+    if (!c) return false;
+    bool ok = VIGEM_SUCCESS(vigem_connect(c));
+    if (ok) vigem_disconnect(c);
+    vigem_free(c);
+    return ok;
+}
+
+static DWORD run_and_wait(const wchar_t *exe, const wchar_t *args, DWORD timeout_ms, bool show)
+{
+    wchar_t cmd[1024];
+    swprintf(cmd, 1024, L"\"%ls\" %ls", exe, args);
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = show ? SW_SHOWNORMAL : SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        applog("Driver setup: couldn't start %ls (error %lu)", exe, GetLastError());
+        return (DWORD)-1;
+    }
+    WaitForSingleObject(pi.hProcess, timeout_ms);
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+/* Removes any registered "ViGEm Bus Driver" product. A half-removed old copy
+   (for example after uninstalling another tool) makes the driver installer
+   believe it's already installed and silently do nothing. */
+static void remove_old_vigem_registrations(void)
+{
+    static const REGSAM views[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    wchar_t msiexec[MAX_PATH];
+    GetSystemDirectoryW(msiexec, MAX_PATH);
+    wcscat(msiexec, L"\\msiexec.exe");
+    for (int v = 0; v < 2; v++) {
+        HKEY root;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                          0, KEY_READ | views[v], &root) != ERROR_SUCCESS) continue;
+        wchar_t codes[8][64]; int ncodes = 0;
+        wchar_t name[256];
+        for (DWORD i = 0; ncodes < 8; i++) {
+            DWORD nl = 256;
+            if (RegEnumKeyExW(root, i, name, &nl, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+            wchar_t disp[256]; DWORD dl = sizeof(disp);
+            if (RegGetValueW(root, name, L"DisplayName", RRF_RT_REG_SZ, NULL, disp, &dl) != ERROR_SUCCESS) continue;
+            if (wcsncmp(disp, L"ViGEm Bus Driver", 16) == 0 && name[0] == L'{' && wcslen(name) < 64)
+                wcscpy(codes[ncodes++], name);
+        }
+        RegCloseKey(root);
+        for (int k = 0; k < ncodes; k++) {
+            wchar_t args[128];
+            swprintf(args, 128, L"/x %ls /qn /norestart", codes[k]);
+            DWORD rc = run_and_wait(msiexec, args, 180000, false);
+            applog("Driver setup: removed old registration %ls (msiexec code %lu)", codes[k], rc);
+        }
+    }
+}
+
+/* Runs elevated: SCJustWorks.exe --install-driver. Exit code 0 = driver works,
+   2 = installed but Windows needs a restart, 1 = failed. */
+static int install_driver_elevated(void)
+{
+    if (driver_works()) { applog("Driver setup: driver already works"); return 0; }
+    wchar_t setup[MAX_PATH];
+    swprintf(setup, MAX_PATH, L"%ls\\%ls", g_exe_dir, DRIVER_SETUP);
+    if (GetFileAttributesW(setup) == INVALID_FILE_ATTRIBUTES) { applog("Driver setup: %ls missing", setup); return 1; }
+
+    remove_old_vigem_registrations();
+
+    DWORD rc = run_and_wait(setup, L"/exenoui /qn /norestart", 300000, false);
+    applog("Driver setup: silent install finished (code %lu)", rc);
+    for (int i = 0; i < 20 && !driver_works(); i++) Sleep(500);    /* device can take a moment to appear */
+    if (driver_works()) return 0;
+
+    /* Last resort: the normal installer window. */
+    applog("Driver setup: silent install didn't take, showing the installer");
+    rc = run_and_wait(setup, L"", 600000, true);
+    applog("Driver setup: interactive install finished (code %lu)", rc);
+    for (int i = 0; i < 20 && !driver_works(); i++) Sleep(500);
+    if (driver_works()) return 0;
+    /* 3010 = success, restart required */
+    return 2;   /* usually an old copy of the driver is still loaded until a restart */
 }
 
 static void run_driver_setup(void)
 {
-    wchar_t path[MAX_PATH];
-    swprintf(path, MAX_PATH, L"%ls\\%ls", g_exe_dir, DRIVER_SETUP);
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(g_hwnd, L"The driver installer is missing. Please run the Steam Controller Just Works installer again.",
-                    APP_NAME, MB_ICONWARNING);
-        return;
-    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
     SHELLEXECUTEINFOW sei = { sizeof(sei) };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.hwnd = g_hwnd;
     sei.lpVerb = L"runas";
-    sei.lpFile = path;
-    sei.lpParameters = L"/exenoui /qn /norestart";
+    sei.lpFile = exe;
+    sei.lpParameters = L"--install-driver";
     sei.nShow = SW_HIDE;
-    if (ShellExecuteExW(&sei) && sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 180000);
-        CloseHandle(sei.hProcess);
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        if (GetLastError() == ERROR_CANCELLED)
+            MessageBoxW(g_hwnd, L"Windows needs your permission to install the controller driver.\n\n"
+                                L"Click \"Fix it\" again and choose Yes.", APP_NAME, MB_ICONINFORMATION);
+        return;
     }
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+    balloon(APP_NAME, L"Installing the controller driver. This takes about a minute...");
+    /* keep the tray responsive while we wait */
+    while (MsgWaitForMultipleObjects(1, &sei.hProcess, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
+    applog("Driver setup finished with code %lu", code);
+
     vigem_try_connect();
     tray_update();
-    if (g_vigem_ok) balloon(APP_NAME, L"All set. Your Steam Controller will now work in games.");
+    if (g_vigem_ok) {
+        balloon(APP_NAME, L"All set. Your Steam Controller now works in games.");
+        open_all();
+    } else if (MessageBoxW(g_hwnd, L"The controller driver is installed, but Windows needs a restart to finish.\n\n"
+                                   L"Restart now?", APP_NAME, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        ShellExecuteW(NULL, L"open", L"shutdown.exe", L"/r /t 0", NULL, SW_HIDE);
+    }
 }
 
 /* ---------------------------------------------------------------- pads */
@@ -539,6 +673,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case NIN_KEYSELECT:
             show_menu();
             break;
+        case NIN_BALLOONUSERCLICK:   /* clicking the "one more step" bubble fixes it directly */
+            if (!g_vigem_ok) run_driver_setup();
+            break;
         }
         return 0;
     case WM_TIMER:
@@ -546,6 +683,21 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             vigem_try_connect();
             check_conflicts();
             if (!g_paused) open_all();
+            if (pad_count() == 0 && g_vigem_ok && !g_paused) {
+                detect_hardware();
+                Uint64 now = SDL_GetTicks();
+                if (!g_no_pad_since) g_no_pad_since = now;
+                /* Nudge once if nothing has connected for a while, in plain words. */
+                if (!g_hint_shown && now - g_no_pad_since > 20000) {
+                    g_hint_shown = true;
+                    if (g_hw & HW_PUCK)
+                        balloon(L"Turn on your controller", L"The wireless puck is plugged in. Press the Steam button on your controller to turn it on.");
+                    else if (!reg_get(L"ShownFirstConnect", 0))
+                        balloon(L"Turn on your controller", L"Press the Steam button to turn it on (puck or Bluetooth), or plug it in with a USB cable. It connects by itself.");
+                }
+            } else {
+                g_no_pad_since = 0;
+            }
             if (g_update_pending && pad_count() == 0) { g_restart_for_update = true; g_quit = true; }
             tray_update();
         } else if (wp == TIMER_FOREGROUND) {
@@ -576,6 +728,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     (void)prev; (void)show;
     g_inst = inst;
 
+    /* Helper modes used by the installer and by "Fix it". */
+    if (wcsstr(cmdline, L"--check-driver")) {
+        init_paths(false);
+        return driver_works() ? 0 : 1;
+    }
+    if (wcsstr(cmdline, L"--install-driver")) {
+        init_paths(false);
+        applog("Driver setup (elevated) starting");
+        int rc = install_driver_elevated();
+        applog("Driver setup (elevated) result %d", rc);
+        return rc;
+    }
+
     /* After an update the old copy may still be shutting down; give it a moment. */
     HANDLE mtx = NULL;
     for (int tries = 0; tries < (wcsstr(cmdline, L"--updated") ? 50 : 1); tries++) {
@@ -594,7 +759,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    init_paths();
+    init_paths(true);
     applog("Starting %s, SDL %d.%d.%d", APP_VERSION_STR, SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
          SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()));
 
@@ -635,7 +800,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     check_conflicts();
     tray_update();
     if (!g_vigem_ok) {
-        balloon(L"One more step", L"Click this icon and choose \"Fix it\" to install the controller driver.");
+        if (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--updated")) {
+            /* Started by hand or by the installer: just fix it (Windows asks for permission). */
+            run_driver_setup();
+        } else {
+            balloon(L"One more step", L"Click here to install the controller driver. Windows will ask for permission once.");
+        }
     }
     open_all();
     tray_update();

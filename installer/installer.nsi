@@ -39,7 +39,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_WELCOMEPAGE_TITLE "Make your Steam Controller just work"
 !define MUI_WELCOMEPAGE_TEXT "This makes your Steam Controller work like an Xbox controller in every game: Game Pass, Epic, GOG, emulators, anything.$\r$\n$\r$\nIt works over the USB cable, the wireless puck and Bluetooth. It starts by itself with Windows, so you set it up once and forget about it.$\r$\n$\r$\nIt also keeps itself up to date automatically.$\r$\n$\r$\nClick Install. Windows will ask once for permission to install the controller driver: say Yes."
 !define MUI_FINISHPAGE_TITLE "Done. Your controller is ready."
-!define MUI_FINISHPAGE_TEXT "Turn on your Steam Controller (or plug it in) and start a game.$\r$\n$\r$\nA small controller icon sits next to the clock. Green means it's working. You never need to open it."
+!define MUI_FINISHPAGE_TEXT "Turn on your Steam Controller (press the Steam button), or plug it in. Before or after this app starts doesn't matter.$\r$\n$\r$\nA small controller icon sits next to the clock. Green means it's working. You never need to open it."
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEFINISHPAGE_BITMAP_NOSTRETCH
@@ -79,23 +79,22 @@ Section "Install"
   File "${BUILD_DIR}\ViGEmBus_Setup.exe"
   File "..\THIRD_PARTY_NOTICES.txt"
 
-  ; ---- Controller driver (ViGEmBus). Lets us show up as an Xbox controller. ----
-  ClearErrors
-  ReadRegDWORD $0 HKLM "SYSTEM\CurrentControlSet\Services\ViGEmBus" "Type"
-  ${If} ${Errors}
-    DetailPrint "Installing the controller driver (ViGEmBus)..."
-    ; The driver is the only part that needs admin rights, so only it asks.
-    ExecShellWait "runas" "$INSTDIR\ViGEmBus_Setup.exe" "/exenoui /qn /norestart" SW_HIDE
-    DetailPrint "Driver installer finished"
-    ClearErrors
-    ReadRegDWORD $0 HKLM "SYSTEM\CurrentControlSet\Services\ViGEmBus" "Type"
-    ${If} ${Errors}
-      ; Silent install didn't take. Fall back to the normal driver installer window.
-      MessageBox MB_ICONINFORMATION|MB_OK "One quick extra step: a driver installer will open. Just click Next / Install until it finishes."
-      ExecShellWait "runas" "$INSTDIR\ViGEmBus_Setup.exe" "" SW_SHOWNORMAL
+  ; ---- Controller driver (ViGEmBus). Lets the controller show up as an Xbox controller. ----
+  ; Ask the app itself whether the driver really works (a leftover registry entry isn't enough).
+  ExecWait '"$INSTDIR\SCJustWorks.exe" --check-driver' $0
+  ${If} $0 != 0
+    DetailPrint "Installing the controller driver (Windows will ask for permission)..."
+    ; Only this step needs admin rights. It also cleans up broken old copies first.
+    ExecShellWait "runas" "$INSTDIR\SCJustWorks.exe" "--install-driver" SW_HIDE
+    ExecWait '"$INSTDIR\SCJustWorks.exe" --check-driver' $0
+    ${If} $0 != 0
+      StrCpy $R9 "restart"
+      DetailPrint "Driver installed; Windows needs a restart to finish."
+    ${Else}
+      DetailPrint "Controller driver ready."
     ${EndIf}
   ${Else}
-    DetailPrint "Controller driver already installed."
+    DetailPrint "Controller driver already installed and working."
   ${EndIf}
 
   ; ---- Start with Windows (for the user running the installer) ----
@@ -120,7 +119,11 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
 
   ; ---- Start it now ----
-  Exec '"$INSTDIR\SCJustWorks.exe"'
+  Exec '"$INSTDIR\SCJustWorks.exe" --startup'
+  ${If} $R9 == "restart"
+    MessageBox MB_YESNO|MB_ICONQUESTION "Almost done: Windows needs a restart to finish installing the controller driver.$\r$\n$\r$\nRestart now?" IDNO +2
+      Reboot
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
