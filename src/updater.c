@@ -28,6 +28,9 @@ static HWND    g_notify;
 static HANDLE  g_wake;
 static wchar_t g_status[96] = L"Updates: not checked yet";
 static wchar_t g_new_version[32];
+static volatile LONG g_ready;     /* an update is installed and waiting for a restart */
+
+bool updater_update_ready(void) { return g_ready != 0; }
 
 const wchar_t *updater_status(void) { return g_status; }
 
@@ -200,18 +203,63 @@ static void exe_dir(wchar_t *dir)
     if (s) *s = 0;
 }
 
+/* Deletes every leftover "*.old" file from earlier updates. One that's still in use
+   (the old copy of a running dll) just stays until the next start. */
 void updater_cleanup_old_files(void)
 {
-    wchar_t dir[MAX_PATH], p[MAX_PATH];
+    wchar_t dir[MAX_PATH], pat[MAX_PATH], p[MAX_PATH];
     exe_dir(dir);
-    swprintf(p, MAX_PATH, L"%ls\\SCJustWorks.exe.old", dir); DeleteFileW(p);
-    swprintf(p, MAX_PATH, L"%ls\\SDL3.dll.old", dir);        DeleteFileW(p);
+    swprintf(pat, MAX_PATH, L"%ls\\*.old", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        swprintf(p, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        DeleteFileW(p);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
-/* Stage every file as .new first, then swap them all; roll back on any failure. */
+static bool read_file(const wchar_t *path, Buf *out)
+{
+    out->data = NULL; out->len = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz;
+    bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart <= MAX_DOWNLOAD;
+    if (ok) {
+        out->len = (DWORD)sz.QuadPart;
+        out->data = (char *)malloc(out->len + 1);
+        DWORD got = 0;
+        ok = out->data && ReadFile(f, out->data, out->len, &got, NULL) && got == out->len;
+    }
+    CloseHandle(f);
+    if (!ok) { free(out->data); out->data = NULL; out->len = 0; }
+    return ok;
+}
+
+/* True if the file on disk already has exactly these bytes (e.g. SDL3.dll didn't change). */
+static bool already_current(const wchar_t *name, const Buf *want)
+{
+    wchar_t dir[MAX_PATH], cur[MAX_PATH];
+    exe_dir(dir);
+    swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, name);
+    Buf have;
+    if (!read_file(cur, &have)) return false;
+    bool same = have.len == want->len && memcmp(have.data, want->data, have.len) == 0;
+    free(have.data);
+    return same;
+}
+
+/* Stage every file as .new first, then swap them all; roll back on any failure.
+   Each swap moves the current file to a fresh, uniquely named .old file, so an
+   old copy that's still loaded (and can't be deleted) never blocks an update. */
 static bool swap_in(const wchar_t **names, Buf *files, int count)
 {
-    wchar_t dir[MAX_PATH], cur[MAX_PATH], nw[MAX_PATH], old[MAX_PATH];
+    wchar_t dir[MAX_PATH], cur[MAX_PATH], nw[MAX_PATH];
+    wchar_t old[2][MAX_PATH];
+    bool had[2] = { false, false };
     exe_dir(dir);
     for (int i = 0; i < count; i++) {
         swprintf(nw, MAX_PATH, L"%ls\\%ls.new", dir, names[i]);
@@ -221,15 +269,20 @@ static bool swap_in(const wchar_t **names, Buf *files, int count)
             return false;
         }
     }
+    DWORD stamp = GetTickCount();
     int done = 0;
+    DWORD err = 0;
     for (; done < count; done++) {
         swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[done]);
         swprintf(nw, MAX_PATH, L"%ls\\%ls.new", dir, names[done]);
-        swprintf(old, MAX_PATH, L"%ls\\%ls.old", dir, names[done]);
-        DeleteFileW(old);
-        bool had = GetFileAttributesW(cur) != INVALID_FILE_ATTRIBUTES;
-        if (had && !MoveFileExW(cur, old, MOVEFILE_REPLACE_EXISTING)) break;
-        if (!MoveFileExW(nw, cur, MOVEFILE_REPLACE_EXISTING)) { if (had) MoveFileExW(old, cur, MOVEFILE_REPLACE_EXISTING); break; }
+        swprintf(old[done], MAX_PATH, L"%ls\\%ls.%lu.old", dir, names[done], stamp);
+        had[done] = GetFileAttributesW(cur) != INVALID_FILE_ATTRIBUTES;
+        if (had[done] && !MoveFileExW(cur, old[done], 0)) { err = GetLastError(); break; }
+        if (!MoveFileExW(nw, cur, MOVEFILE_REPLACE_EXISTING)) {
+            err = GetLastError();
+            if (had[done]) MoveFileExW(old[done], cur, MOVEFILE_REPLACE_EXISTING);
+            break;
+        }
     }
     if (done == count) {
         /* Antivirus can quarantine a freshly written exe a moment later. Make sure the new
@@ -245,18 +298,14 @@ static bool swap_in(const wchar_t **names, Buf *files, int count)
         }
         if (all_there) return true;
         applog("Update: new files vanished after install (antivirus?), restoring the old version");
-        for (int k = 0; k < count; k++) {
-            swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[k]);
-            swprintf(old, MAX_PATH, L"%ls\\%ls.old", dir, names[k]);
-            MoveFileExW(old, cur, MOVEFILE_REPLACE_EXISTING);
-        }
-        return false;
+        done = count;
+    } else {
+        applog("Update: swap failed at %ls (error %lu), rolling back", names[done], err);
     }
-    applog("Update: swap failed at %ls (error %lu), rolling back", names[done], GetLastError());
+    /* undo only what this attempt actually moved */
     for (int k = 0; k < done; k++) {
         swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[k]);
-        swprintf(old, MAX_PATH, L"%ls\\%ls.old", dir, names[k]);
-        MoveFileExW(old, cur, MOVEFILE_REPLACE_EXISTING);
+        if (had[k]) MoveFileExW(old[k], cur, MOVEFILE_REPLACE_EXISTING);
     }
     for (int k = 0; k < count; k++) { swprintf(nw, MAX_PATH, L"%ls\\%ls.new", dir, names[k]); DeleteFileW(nw); }
     return false;
@@ -267,6 +316,10 @@ static bool swap_in(const wchar_t **names, Buf *files, int count)
 static void check_once(void)
 {
     static const int mine[3] = { APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH };
+    if (g_ready) {   /* already installed; nothing to do until the app restarts */
+        set_status(L"Update %ls ready: restarts when you're not playing", g_new_version);
+        return;
+    }
     Buf rel;
     if (!http_get(L"https://api.github.com/repos/" UPDATE_OWNER L"/" UPDATE_REPO L"/releases/latest", &rel)) {
         set_status(L"Updates: couldn't reach GitHub, will retry", NULL);
@@ -312,16 +365,18 @@ static void check_once(void)
             applog("Update: checksum mismatch for %s, ignoring this release", all_assets[i]);
             free(f.data); ok = false; break;
         }
+        if (already_current(all_names[i], &f)) { free(f.data); continue; }   /* unchanged file */
         names[count] = all_names[i];
         files[count] = f;
         count++;
     }
     free(rel.data);
 
-    if (ok && count > 0 && swap_in(names, files, count)) {
+    if (ok && (count == 0 || swap_in(names, files, count))) {
         wcsncpy(g_new_version, wtag, 31);
-        applog("Update: installed %ls, restarting", wtag);
-        set_status(L"Updated to %ls", wtag);
+        InterlockedExchange(&g_ready, 1);
+        applog("Update: installed %ls, will restart when the controller is idle", wtag);
+        set_status(L"Update %ls ready: restarts when you're not playing", wtag);
         PostMessageW(g_notify, WM_APP_UPDATE_READY, (WPARAM)g_new_version, 0);
     } else {
         set_status(L"Updates: version %ls found but couldn't install, will retry", wtag);
@@ -335,7 +390,7 @@ static DWORD WINAPI worker(LPVOID arg)
     DWORD wait = CHECK_FIRST_DELAY_MS;
     for (;;) {
         WaitForSingleObject(g_wake, wait);
-        set_status(L"Checking for updates...", NULL);
+        if (!g_ready) set_status(L"Checking for updates...", NULL);
         check_once();
         wait = CHECK_INTERVAL_MS;
     }
