@@ -37,8 +37,8 @@ the app goes quiet so Steam Input handles it and you never get double input.
 
 ## Releasing a new version
 1. Bump the version in `src/version.h`.
-2. Commit, then tag and push: `git tag v1.2.1 && git push origin v1.2.1`.
-3. GitHub Actions builds everything and publishes the release. Installed copies update themselves.
+2. Commit and push to `main`.
+3. GitHub Actions builds everything and publishes release `vX.Y.Z`. Installed copies update themselves.
 
 ## Building locally (Linux)
 `sudo apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis` then `sh build.sh`.
