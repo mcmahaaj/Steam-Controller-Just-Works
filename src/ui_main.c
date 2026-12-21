@@ -18,7 +18,7 @@
 
 /* layout in 96-dpi units */
 #define W_CLIENT     760
-#define H_CLIENT     708
+#define H_CLIENT     742
 
 /* clickable things */
 enum { HIT_NONE, HIT_SEG0, HIT_SEG1, HIT_SEG2, HIT_RUMBLE, HIT_MAPPING, HIT_AUTOSTART, HIT_UPDATES,
@@ -608,10 +608,27 @@ static void draw_update_area(float x, float y, float w, float h)
     }
 }
 
+/* "Are you sure?" for resetting everything: a sentence and two buttons, in place */
+static void confirm_bar(float x, float y, const wchar_t *question)
+{
+    float qw = text_width(question, f_body);
+    text(x, y, qw + 4, 30, question, f_body, C_TEXT, AL_LEFT);
+    ui_button(HIT_RESET_NO, x + qw + 14, y, 80, 30, L"Cancel", false);
+    /* the destructive one: red */
+    bool hov = g_hover == KEY(HIT_RESET_YES, 0);
+    float bx = x + qw + 14 + 88;
+    add_hit(HIT_RESET_YES, 0, bx, y, 130, 30);
+    GpPath *p = rr_path(bx, y, 130, 30, 8);
+    fill_path_vgrad(p, y, y + 30, hov ? A(255, 0xFF6B6F) : A(255, 0xF0525A), A(255, 0xC93A42));
+    stroke_path(p, A(255, 0xFF8A8E), 1.0f);
+    GdipDeletePath(p);
+    text(bx, y, 130, 30, L"Yes, reset all", f_body, C_WHITE, AL_CENTER);
+}
+
 static void draw_settings(float y)
 {
     const float L = 24, Wd = W_CLIENT - 48;
-    rr(L, y, Wd, 154, 14, C_CARD, C_CARD_EDGE);
+    rr(L, y, Wd, 204, 14, C_CARD, C_CARD_EDGE);
 
     /* row 1: trackpads, rumble, mapping */
     float ry = y + 18;
@@ -656,6 +673,12 @@ static void draw_settings(float y)
     text(tx + tw + 10, r2, 160, 34, L"Start with Windows", f_body, g_hover == KEY(HIT_AUTOSTART, 0) ? C_TEXT : C_TEXT2, AL_LEFT);
 
     draw_update_area(L + 215, r2, Wd - 215 - 20, 34);
+
+    /* row 3: reset everything (asks first) */
+    rr(L + 20, y + 150, Wd - 40, 1, 0, C_CARD_EDGE, 0);
+    float r3 = y + 160;
+    if (g_confirm_reset == 1) confirm_bar(L + 20, r3, L"Reset every button and setting to default?");
+    else ui_button(HIT_RESET_ASK, L + 20, r3, 200, 32, L"Reset all settings", false);
 }
 
 /* ------------------------------------------------------------------ remapping, in place
@@ -816,23 +839,6 @@ static void flow_chip(Flow *f, int id, int arg, const wchar_t *t, bool sel, floa
     if (w < minw) w = minw;
     if (f->x + w > f->x1 && f->x > f->x0) { f->x = f->x0; f->y += 34; }
     f->x += chip(id, arg, f->x, f->y, t, sel, minw) + 6;
-}
-
-/* "Are you sure?" for resetting everything: a sentence and two buttons, in place */
-static void confirm_bar(float x, float y, const wchar_t *question)
-{
-    float qw = text_width(question, f_body);
-    text(x, y, qw + 4, 30, question, f_body, C_TEXT, AL_LEFT);
-    ui_button(HIT_RESET_NO, x + qw + 14, y, 80, 30, L"Cancel", false);
-    /* the destructive one: red */
-    bool hov = g_hover == KEY(HIT_RESET_YES, 0);
-    float bx = x + qw + 14 + 88;
-    add_hit(HIT_RESET_YES, 0, bx, y, 130, 30);
-    GpPath *p = rr_path(bx, y, 130, 30, 8);
-    fill_path_vgrad(p, y, y + 30, hov ? A(255, 0xFF6B6F) : A(255, 0xF0525A), A(255, 0xC93A42));
-    stroke_path(p, A(255, 0xFF8A8E), 1.0f);
-    GdipDeletePath(p);
-    text(bx, y, 130, 30, L"Yes, reset all", f_body, C_WHITE, AL_CENTER);
 }
 
 static void draw_sheet(float y)
@@ -1016,17 +1022,7 @@ static void paint(HWND h)
     if (!g_sheet) {
         wchar_t ver[64];
         swprintf(ver, 64, L"Version %ls", APP_VERSION_STR_W);
-        text(0, 674, W_CLIENT - 26, 22, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
-        if (g_confirm_reset == 1) {
-            confirm_bar(28, 668, L"Reset every button and setting to default?");
-        } else {
-            const wchar_t *t = L"Reset all settings to default";
-            float w = text_width(t, f_small) + 8;
-            bool hov = g_hover == KEY(HIT_RESET_ASK, 0);
-            add_hit(HIT_RESET_ASK, 0, 40, 674, w, 22);
-            text(40, 674, w, 22, t, f_small, hov ? C_TEXT : C_DIM, AL_LEFT);
-            if (hov) rr(44, 692, w - 8, 1, 0, C_DIM, 0);
-        }
+        text(0, 714, W_CLIENT - 26, 22, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
     }
 
     GdipDeleteGraphics(G);
