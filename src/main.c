@@ -1,0 +1,708 @@
+/*
+ * Steam Controller Just Works
+ *
+ * A tiny tray app that makes the Steam Controller (2026) behave like an
+ * Xbox controller in every game, with no Steam and no setup.
+ *
+ *  - Reads the controller with SDL3's built-in Steam Controller driver
+ *    (USB cable, wireless puck, Bluetooth). SDL also turns off "lizard mode"
+ *    (the trackpad-as-mouse fallback) while we hold the controller.
+ *  - Presents each controller to Windows as a virtual Xbox 360 pad through
+ *    the ViGEmBus driver, and passes game rumble back to the controller.
+ *  - Optional: right trackpad moves the mouse, pad clicks are mouse buttons,
+ *    left trackpad scrolls, so the desktop still works without lizard mode.
+ *  - Steps aside while Steam or Steamless Controller is running, so you never
+ *    get double input.
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <mmsystem.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <math.h>
+
+#include <SDL3/SDL.h>
+#include <ViGEm/Client.h>
+
+#include "resource.h"
+#include "mapping.h"
+#include "version.h"
+#include "updater.h"
+
+#define APP_NAME       L"Steam Controller Just Works"
+#define APP_KEY        L"Software\\SCJustWorks"
+#define RUN_KEY        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define RUN_VALUE      L"SCJustWorks"
+#define DRIVER_SETUP   L"ViGEmBus_Setup.exe"
+#define MAX_PADS       8
+#define WM_TRAY        (WM_APP + 1)
+#define TIMER_HOUSEKEEP 1
+#define TIMER_FOREGROUND 2
+
+#define VALVE_VID      0x28DE
+#define STEAM_VIRTUAL_PID 0x11FF
+
+enum { ID_STATUS = 100, ID_BATTERY, ID_FIX_DRIVER, ID_AUTOSTART, ID_PAUSE_STEAM,
+       ID_MAPPING, ID_UPDATE_STATUS, ID_CHECK_UPDATES, ID_TEST, ID_LOG, ID_QUIT };
+
+typedef enum { ST_IDLE, ST_ACTIVE, ST_PAUSED, ST_ERROR } AppState;
+
+
+static HINSTANCE     g_inst;
+static HWND          g_hwnd;
+static NOTIFYICONDATAW g_nid;
+static bool          g_tray_added;
+static UINT          g_taskbar_created;
+static PVIGEM_CLIENT g_vigem;
+static bool          g_vigem_ok;
+static Pad           g_pads[MAX_PADS];
+static bool          g_paused;
+static wchar_t       g_pause_reason[128];
+static bool          g_opt_pause_steam = true;
+static AppState      g_state = (AppState)-1;
+static wchar_t       g_log_path[MAX_PATH];
+static wchar_t       g_exe_dir[MAX_PATH];
+static bool          g_quit;
+static bool          g_timer_hi;
+static bool          g_steam_game_front;
+static bool          g_update_pending;
+static bool          g_restart_for_update;
+static HANDLE       g_mutex;
+
+/* ------------------------------------------------------------------ log */
+
+void applog(const char *fmt, ...)
+{
+    FILE *f = _wfopen(g_log_path, L"a");
+    if (!f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static void init_paths(void)
+{
+    GetModuleFileNameW(NULL, g_exe_dir, MAX_PATH);
+    wchar_t *slash = wcsrchr(g_exe_dir, L'\\');
+    if (slash) *slash = 0;
+
+    wchar_t base[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (!n || n >= MAX_PATH) wcscpy(base, g_exe_dir);
+    swprintf(g_log_path, MAX_PATH, L"%ls\\SCJustWorks", base);
+    CreateDirectoryW(g_log_path, NULL);
+    wcscat(g_log_path, L"\\log.txt");
+    /* start a fresh log each run so it never grows without bound */
+    FILE *f = _wfopen(g_log_path, L"w");
+    if (f) fclose(f);
+}
+
+/* ------------------------------------------------------------- settings */
+
+static DWORD reg_get(const wchar_t *name, DWORD def)
+{
+    DWORD v = def, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, APP_KEY, name, RRF_RT_REG_DWORD, NULL, &v, &sz) != ERROR_SUCCESS)
+        return def;
+    return v;
+}
+
+static void reg_set(const wchar_t *name, DWORD v)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, APP_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+static bool autostart_enabled(void)
+{
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+}
+
+static void autostart_set(bool on)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (on) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --startup", exe);
+        RegSetValueExW(k, RUN_VALUE, 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, RUN_VALUE);
+    }
+    RegCloseKey(k);
+}
+
+/* ----------------------------------------------------------------- tray */
+
+static HICON icon_for(AppState s)
+{
+    int id = s == ST_ACTIVE ? IDI_ACTIVE : s == ST_PAUSED ? IDI_PAUSED : s == ST_ERROR ? IDI_STERR : IDI_IDLE;
+    return (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(id), IMAGE_ICON,
+                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+}
+
+static int pad_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) n++;
+    return n;
+}
+
+static const wchar_t *conn_name(Pad *p)
+{
+    Uint16 pid = SDL_GetGamepadProduct(p->gp);
+    if (pid == 0x1302) return L"USB cable";
+    if (pid == 0x1303) return L"Bluetooth";
+    if (pid == 0x1304 || pid == 0x1305) return L"wireless puck";
+    return SDL_GetGamepadConnectionState(p->gp) == SDL_JOYSTICK_CONNECTION_WIRELESS ? L"wireless" : L"USB cable";
+}
+
+static void status_text(wchar_t *buf, size_t n)
+{
+    if (!g_vigem_ok) { swprintf(buf, n, L"Setup not finished: controller driver missing"); return; }
+    if (g_paused)    { swprintf(buf, n, L"Resting: %ls", g_pause_reason); return; }
+    int c = pad_count();
+    if (c == 0)      { swprintf(buf, n, L"Waiting for a Steam Controller..."); return; }
+    Pad *first = NULL;
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) { first = &g_pads[i]; break; }
+    if (c == 1) swprintf(buf, n, L"Working: Steam Controller (%ls)", conn_name(first));
+    else        swprintf(buf, n, L"Working: %d Steam Controllers", c);
+}
+
+static void battery_text(wchar_t *buf, size_t n)
+{
+    buf[0] = 0;
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (!g_pads[i].gp) continue;
+        int pct = -1;
+        SDL_PowerState ps = SDL_GetGamepadPowerInfo(g_pads[i].gp, &pct);
+        if (pct >= 0)
+            swprintf(buf, n, L"Battery: %d%%%ls", pct, ps == SDL_POWERSTATE_CHARGING ? L" (charging)" : L"");
+        return;
+    }
+}
+
+static void tray_update(void)
+{
+    AppState s = !g_vigem_ok ? ST_ERROR : g_paused ? ST_PAUSED : pad_count() ? ST_ACTIVE : ST_IDLE;
+    wchar_t tip[128];
+    status_text(tip, 128);
+    if (g_nid.hIcon && s != g_state) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+    if (!g_nid.hIcon) g_nid.hIcon = icon_for(s);
+    g_state = s;
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+    wcsncpy(g_nid.szTip, tip, ARRAYSIZE(g_nid.szTip) - 1);
+    if (!g_tray_added) {
+        g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_nid);
+        if (g_tray_added) {
+            g_nid.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        }
+    } else if (!Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
+        g_tray_added = false; /* Explorer went away; re-add on next housekeeping tick */
+    }
+}
+
+static void balloon(const wchar_t *title, const wchar_t *msg)
+{
+    if (!g_tray_added) return;
+    NOTIFYICONDATAW n = g_nid;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy(n.szInfoTitle, title, ARRAYSIZE(n.szInfoTitle) - 1);
+    wcsncpy(n.szInfo, msg, ARRAYSIZE(n.szInfo) - 1);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+/* --------------------------------------------------------------- ViGEm */
+
+static void CALLBACK on_x360_notify(PVIGEM_CLIENT c, PVIGEM_TARGET t, UCHAR large, UCHAR small, UCHAR led, LPVOID user)
+{
+    (void)c; (void)t; (void)led;
+    Pad *p = (Pad *)user;
+    InterlockedExchange(&p->rumble, ((LONG)large << 8) | small);
+}
+
+static void vigem_try_connect(void)
+{
+    if (g_vigem_ok) return;
+    if (!g_vigem) g_vigem = vigem_alloc();
+    if (!g_vigem) return;
+    VIGEM_ERROR e = vigem_connect(g_vigem);
+    if (VIGEM_SUCCESS(e)) {
+        g_vigem_ok = true;
+        applog("ViGEmBus connected");
+    } else {
+        static VIGEM_ERROR last;
+        if (e != last) applog("ViGEmBus connect failed: 0x%08X", (unsigned)e);
+        last = e;
+    }
+}
+
+static void run_driver_setup(void)
+{
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%ls\\%ls", g_exe_dir, DRIVER_SETUP);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(g_hwnd, L"The driver installer is missing. Please run the Steam Controller Just Works installer again.",
+                    APP_NAME, MB_ICONWARNING);
+        return;
+    }
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd = g_hwnd;
+    sei.lpVerb = L"runas";
+    sei.lpFile = path;
+    sei.lpParameters = L"/exenoui /qn /norestart";
+    sei.nShow = SW_HIDE;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 180000);
+        CloseHandle(sei.hProcess);
+    }
+    vigem_try_connect();
+    tray_update();
+    if (g_vigem_ok) balloon(APP_NAME, L"All set. Your Steam Controller will now work in games.");
+}
+
+/* ---------------------------------------------------------------- pads */
+
+static bool is_wanted(SDL_JoystickID id)
+{
+    Uint16 vid = SDL_GetJoystickVendorForID(id);
+    Uint16 pid = SDL_GetJoystickProductForID(id);
+    return vid == VALVE_VID && pid != STEAM_VIRTUAL_PID && SDL_IsGamepad(id);
+}
+
+static Pad *find_pad(SDL_JoystickID id)
+{
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp && g_pads[i].id == id) return &g_pads[i];
+    return NULL;
+}
+
+static void close_pad(Pad *p)
+{
+    mapping_release_all(p);
+    if (p->target) {
+        vigem_target_x360_unregister_notification(p->target);
+        vigem_target_remove(g_vigem, p->target);
+        vigem_target_free(p->target);
+    }
+    if (p->gp) SDL_CloseGamepad(p->gp); /* controller falls back to lizard mode by itself */
+    ZeroMemory(p, sizeof(*p));
+}
+
+static void open_pad(SDL_JoystickID id)
+{
+    if (find_pad(id) || !is_wanted(id) || g_paused || !g_vigem_ok) return;
+    Pad *p = NULL;
+    for (int i = 0; i < MAX_PADS; i++) if (!g_pads[i].gp) { p = &g_pads[i]; break; }
+    if (!p) return;
+
+    ZeroMemory(p, sizeof(*p));
+    p->gp = SDL_OpenGamepad(id);
+    if (!p->gp) { applog("SDL_OpenGamepad failed: %s", SDL_GetError()); return; }
+    p->id = id;
+
+    p->target = vigem_target_x360_alloc();
+    VIGEM_ERROR e = vigem_target_add(g_vigem, p->target);
+    if (!VIGEM_SUCCESS(e)) {
+        applog("vigem_target_add failed: 0x%08X", (unsigned)e);
+        vigem_target_free(p->target);
+        p->target = NULL;
+        SDL_CloseGamepad(p->gp);
+        p->gp = NULL;
+        if (e == VIGEM_ERROR_BUS_NOT_FOUND || e == VIGEM_ERROR_BUS_INVALID_HANDLE) g_vigem_ok = false;
+        return;
+    }
+    vigem_target_x360_register_notification(g_vigem, p->target, on_x360_notify, p);
+
+    applog("Controller added: %s (VID %04X PID %04X), %ls",
+         SDL_GetGamepadName(p->gp), SDL_GetGamepadVendor(p->gp), SDL_GetGamepadProduct(p->gp), conn_name(p));
+    /* Tell the user it worked the first time only; after that the green icon says it. */
+    if (!reg_get(L"ShownFirstConnect", 0)) {
+        wchar_t msg[160];
+        swprintf(msg, 160, L"Steam Controller connected (%ls). It now works as an Xbox controller in your games.", conn_name(p));
+        balloon(L"Controller ready", msg);
+        reg_set(L"ShownFirstConnect", 1);
+    }
+}
+
+static void open_all(void)
+{
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; i++) open_pad(ids[i]);
+    SDL_free(ids);
+}
+
+static void close_all(void)
+{
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) close_pad(&g_pads[i]);
+}
+
+void app_mapping_changed(void)
+{
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) mapping_release_all(&g_pads[i]);
+}
+
+static void update_pad(Pad *p)
+{
+    XUSB_REPORT r;
+    int pressed = mapping_apply(p, &r, g_steam_game_front);   /* Steam Input has Steam games */
+    if (pressed >= 0) ui_mapping_focus_source(pressed);
+
+    if (!p->have_last || memcmp(&r, &p->last, sizeof(r)) != 0) {
+        VIGEM_ERROR e = vigem_target_x360_update(g_vigem, p->target, r);
+        if (VIGEM_SUCCESS(e)) { p->last = r; p->have_last = true; }
+    }
+
+    /* rumble from the game -> controller */
+    LONG rum = InterlockedCompareExchange(&p->rumble, 0, 0);
+    Uint64 now = SDL_GetTicks();
+    if (rum != p->applied_rumble || (rum && now - p->rumble_sent_at > 1000)) {
+        Uint16 lo = (Uint16)(((rum >> 8) & 0xFF) * 257);
+        Uint16 hi = (Uint16)((rum & 0xFF) * 257);
+        SDL_RumbleGamepad(p->gp, lo, hi, rum ? 2000 : 0);
+        p->applied_rumble = rum;
+        p->rumble_sent_at = now;
+    }
+}
+
+/* ------------------------------------------------- Steam / Steamless check */
+
+static const wchar_t *conflicting_process(void)
+{
+    static const struct { const wchar_t *exe; const wchar_t *name; bool unused; } list[] = {
+        { L"steamlesscontroller.exe",   L"Steamless Controller is running", false },
+        { L"steamless-controller.exe",  L"Steamless Controller is running", false },
+        { L"steamless_controller.exe",  L"Steamless Controller is running", false },
+        { L"opensteamcontroller.exe",   L"OpenSteamController is running",  false },
+        { L"open-steam-controller.exe", L"OpenSteamController is running",  false },
+        { L"open_steam_controller.exe", L"OpenSteamController is running",  false },
+    };
+    const wchar_t *found = NULL;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return NULL;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe)) {
+        for (size_t i = 0; i < ARRAYSIZE(list); i++) {
+            if (_wcsicmp(pe.szExeFile, list[i].exe) == 0) { found = list[i].name; break; }
+        }
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+/* Is the window in front a game that Steam launched (or Steam's own Big Picture)?
+   Steam already drives the controller for those through Steam Input, so we go
+   quiet to avoid double input. Everything else (Game Pass, Epic, GOG, emulators,
+   random downloads) gets our virtual Xbox pad. */
+static DWORD parent_of(HANDLE snap, DWORD pid, wchar_t *exe, size_t exe_n)
+{
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (pe.th32ProcessID == pid) {
+            if (exe) wcsncpy(exe, pe.szExeFile, exe_n - 1);
+            return pe.th32ParentProcessID;
+        }
+    }
+    return 0;
+}
+
+static bool foreground_is_steam_game(void)
+{
+    static DWORD cached_pid;
+    static bool cached_result;
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!fg) return false;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    if (pid == cached_pid) return cached_result;
+
+    bool result = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        DWORD cur = pid;
+        for (int depth = 0; depth < 10 && cur; depth++) {
+            wchar_t exe[MAX_PATH] = L"";
+            DWORD parent = parent_of(snap, cur, exe, MAX_PATH);
+            if (!exe[0]) break;
+            if (_wcsicmp(exe, L"steam.exe") == 0 || _wcsicmp(exe, L"steamwebhelper.exe") == 0 ||
+                _wcsicmp(exe, L"gameoverlayui.exe") == 0) {
+                result = true;
+                break;
+            }
+            if (_wcsicmp(exe, L"explorer.exe") == 0 || parent == cur) break;
+            cur = parent;
+        }
+        CloseHandle(snap);
+    }
+    cached_pid = pid;
+    cached_result = result;
+    return result;
+}
+
+static void check_conflicts(void)
+{
+    const wchar_t *why = conflicting_process();
+    bool want_pause = why != NULL;
+    if (want_pause && !g_paused) {
+        g_paused = true;
+        wcsncpy(g_pause_reason, why, ARRAYSIZE(g_pause_reason) - 1);
+        applog("Pausing: %ls", why);
+        close_all();
+    } else if (!want_pause && g_paused) {
+        g_paused = false;
+        applog("Resuming");
+        open_all();
+    } else if (want_pause) {
+        wcsncpy(g_pause_reason, why, ARRAYSIZE(g_pause_reason) - 1);
+    }
+}
+
+/* ----------------------------------------------------------------- menu */
+
+static void show_menu(void)
+{
+    HMENU m = CreatePopupMenu();
+    wchar_t s[128], bat[64];
+    status_text(s, 128);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, ID_STATUS, s);
+    battery_text(bat, 64);
+    if (bat[0]) AppendMenuW(m, MF_STRING | MF_GRAYED, ID_BATTERY, bat);
+    if (!g_vigem_ok) {
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(m, MF_STRING, ID_FIX_DRIVER, L"Fix it (installs the controller driver)");
+        SetMenuDefaultItem(m, ID_FIX_DRIVER, FALSE);
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_MAPPING, L"Change button mapping...");
+    if (g_vigem_ok) SetMenuDefaultItem(m, ID_MAPPING, FALSE);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING | (g_opt_pause_steam ? MF_CHECKED : 0), ID_PAUSE_STEAM, L"Let Steam handle Steam games");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_TEST, L"Test my controller...");
+    AppendMenuW(m, MF_STRING, ID_LOG, L"Open troubleshooting log");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, ID_UPDATE_STATUS, updater_status());
+    AppendMenuW(m, MF_STRING, ID_CHECK_UPDATES, L"Check for updates now");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit");
+
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g_hwnd, NULL);
+    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+
+    switch (cmd) {
+    case ID_FIX_DRIVER: run_driver_setup(); break;
+    case ID_AUTOSTART:  autostart_set(!autostart_enabled()); break;
+    case ID_PAUSE_STEAM:
+        g_opt_pause_steam = !g_opt_pause_steam;
+        reg_set(L"LetSteamHandleSteamGames", g_opt_pause_steam);
+        break;
+    case ID_MAPPING: ui_open_mapping(g_inst); break;
+    case ID_TEST: ShellExecuteW(NULL, L"open", L"control.exe", L"joy.cpl", NULL, SW_SHOWNORMAL); break;
+    case ID_CHECK_UPDATES: updater_check_now(); break;
+    case ID_LOG:  ShellExecuteW(NULL, L"open", g_log_path, NULL, NULL, SW_SHOWNORMAL); break;
+    case ID_QUIT: g_quit = true; break;
+    }
+    tray_update();
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == g_taskbar_created && g_taskbar_created) {
+        g_tray_added = false;
+        if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+        tray_update();
+        return 0;
+    }
+    switch (msg) {
+    case WM_TRAY:
+        switch (LOWORD(lp)) {
+        case WM_CONTEXTMENU:   /* right click */
+        case NIN_SELECT:       /* left click */
+        case NIN_KEYSELECT:
+            show_menu();
+            break;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == TIMER_HOUSEKEEP) {
+            vigem_try_connect();
+            check_conflicts();
+            if (!g_paused) open_all();
+            if (g_update_pending && pad_count() == 0) { g_restart_for_update = true; g_quit = true; }
+            tray_update();
+        } else if (wp == TIMER_FOREGROUND) {
+            bool front = g_opt_pause_steam && foreground_is_steam_game();
+            if (front != g_steam_game_front) {
+                g_steam_game_front = front;
+                applog(front ? "Steam game in front: letting Steam handle the controller" : "Non-Steam app in front: Xbox pad active");
+            }
+        }
+        return 0;
+    case WM_APP_UPDATE_READY:
+        g_update_pending = true;   /* restart as soon as no controller is in use */
+        return 0;
+    case WM_ENDSESSION:
+        if (wp) { close_all(); g_quit = true; }
+        return 0;
+    case WM_DESTROY:
+        g_quit = true;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* ----------------------------------------------------------------- main */
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
+{
+    (void)prev; (void)show;
+    g_inst = inst;
+
+    /* After an update the old copy may still be shutting down; give it a moment. */
+    HANDLE mtx = NULL;
+    for (int tries = 0; tries < (wcsstr(cmdline, L"--updated") ? 50 : 1); tries++) {
+        if (mtx) CloseHandle(mtx);
+        mtx = CreateMutexW(NULL, TRUE, L"Local\\SCJustWorks.SingleInstance");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        Sleep(100);
+    }
+    g_mutex = mtx;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        /* Already running. If the user launched it by hand, tell them where it lives. */
+        if (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--quiet"))
+            MessageBoxW(NULL, L"Steam Controller Just Works is already running.\n\n"
+                              L"Look for the little controller icon next to the clock.", APP_NAME, MB_ICONINFORMATION);
+        return 0;
+    }
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    init_paths();
+    applog("Starting %s, SDL %d.%d.%d", APP_VERSION_STR, SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
+         SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()));
+
+    g_opt_pause_steam    = reg_get(L"LetSteamHandleSteamGames", 1) != 0;
+    mapping_load();
+    if (wcsstr(cmdline, L"--enable-autostart")) autostart_set(true);
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"SCJustWorksWnd";
+    RegisterClassExW(&wc);
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, 0, 0, 0, 0, 0, NULL, NULL, inst, NULL);
+    g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hwnd;
+    g_nid.uID = 1;
+    g_nid.uCallbackMessage = WM_TRAY;
+
+    /* Only Valve's Steam Controller driver; leave every other controller and backend alone. */
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+    SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_DIRECTINPUT, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        applog("SDL_Init failed: %s", SDL_GetError());
+        MessageBoxW(NULL, L"Could not start the controller system. Try reinstalling.", APP_NAME, MB_ICONERROR);
+        return 1;
+    }
+
+    vigem_try_connect();
+    check_conflicts();
+    tray_update();
+    if (!g_vigem_ok) {
+        balloon(L"One more step", L"Click this icon and choose \"Fix it\" to install the controller driver.");
+    }
+    open_all();
+    tray_update();
+    updater_cleanup_old_files();
+    updater_start(g_hwnd);
+    if (wcsstr(cmdline, L"--updated")) {
+        wchar_t msg[128];
+        swprintf(msg, 128, L"Updated to version %ls. Nothing else to do.", APP_VERSION_STR_W);
+        balloon(APP_NAME, msg);
+    }
+    SetTimer(g_hwnd, TIMER_HOUSEKEEP, 2000, NULL);
+    SetTimer(g_hwnd, TIMER_FOREGROUND, 300, NULL);
+
+    while (!g_quit) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) g_quit = true;
+            if (ui_is_dialog_message(&msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        SDL_Event ev;
+        bool changed = false;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
+                open_pad(ev.gdevice.which);
+                changed = true;
+            } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                Pad *p = find_pad(ev.gdevice.which);
+                if (p) {
+                    applog("Controller removed");
+                    close_pad(p);
+                    changed = true;
+                }
+            }
+        }
+        if (changed) tray_update();
+
+        int active = 0;
+        for (int i = 0; i < MAX_PADS; i++) {
+            if (g_pads[i].gp) { update_pad(&g_pads[i]); active++; }
+        }
+
+        /* ~1 ms polling while a controller is in use, relaxed otherwise */
+        if (active && !g_timer_hi) { timeBeginPeriod(1); g_timer_hi = true; }
+        if (!active && g_timer_hi) { timeEndPeriod(1); g_timer_hi = false; }
+        MsgWaitForMultipleObjects(0, NULL, FALSE, active ? 1 : 50, QS_ALLINPUT);
+    }
+
+    applog("Quitting");
+    close_all();
+    if (g_timer_hi) timeEndPeriod(1);
+    if (g_tray_added) Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    if (g_vigem) { if (g_vigem_ok) vigem_disconnect(g_vigem); vigem_free(g_vigem); }
+    SDL_Quit();
+    ReleaseMutex(g_mutex);
+    CloseHandle(g_mutex);
+    if (g_restart_for_update) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);       /* now the new version on disk */
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --updated", exe);
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
+    return 0;
+}
