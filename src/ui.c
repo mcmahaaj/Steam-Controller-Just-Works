@@ -116,6 +116,7 @@ void ui_open_mapping(HINSTANCE inst)
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+        wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
         wc.lpszClassName = L"SCJustWorksMapping";
         RegisterClassExW(&wc);
         registered = true;

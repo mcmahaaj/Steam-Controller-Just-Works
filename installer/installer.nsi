@@ -41,7 +41,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_WELCOMEPAGE_TITLE "Make your Steam Controller just work"
 !define MUI_WELCOMEPAGE_TEXT "This makes your Steam Controller work like an Xbox controller in every game: Game Pass, Epic, GOG, emulators, anything.$\r$\n$\r$\nIt works over the USB cable, the wireless puck and Bluetooth. It starts by itself with Windows, so you set it up once and forget about it.$\r$\n$\r$\nIt also keeps itself up to date automatically.$\r$\n$\r$\nClick Install. Windows will ask once for permission to install the controller driver: say Yes."
 !define MUI_FINISHPAGE_TITLE "Done. Your controller is ready."
-!define MUI_FINISHPAGE_TEXT "Turn on your Steam Controller (press the Steam button), or plug it in. Before or after this app starts doesn't matter.$\r$\n$\r$\nA small controller icon sits next to the clock. Green means it's working. You never need to open it."
+!define MUI_FINISHPAGE_TEXT "Turn on your Steam Controller (press the Steam button), or plug it in. Before or after this app starts doesn't matter.$\r$\n$\r$\nA small controller icon sits next to the clock (you may need to click the ^ arrow to see it). A green dot on it means it's working. You never need to open it."
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEFINISHPAGE_BITMAP_NOSTRETCH

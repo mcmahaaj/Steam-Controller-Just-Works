@@ -154,9 +154,20 @@ static void autostart_set(bool on)
 
 /* ----------------------------------------------------------------- tray */
 
+/* True when the taskbar is light (Windows "light" mode), so the tray icon must be dark. */
+static bool taskbar_is_light(void)
+{
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, NULL, &v, &sz) != ERROR_SUCCESS) return false;
+    return v != 0;
+}
+
 static HICON icon_for(AppState s)
 {
+    bool light = taskbar_is_light();
     int id = s == ST_ACTIVE ? IDI_ACTIVE : s == ST_PAUSED ? IDI_PAUSED : s == ST_ERROR ? IDI_STERR : IDI_IDLE;
+    if (light) id += IDI_IDLE_L - IDI_IDLE;
     return (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(id), IMAGE_ICON,
                              GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
 }
@@ -826,6 +837,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             balloon(L"Update ready", msg);
         }
         return 0;
+    case WM_SETTINGCHANGE:
+    case WM_DPICHANGED:
+        /* light/dark taskbar switched (or scaling changed): redraw the tray icon to match */
+        if (msg == WM_DPICHANGED || (lp && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0)) {
+            if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+            tray_update();
+        }
+        break;
     case WM_ENDSESSION:
         if (wp) { close_all(); g_quit = true; }
         return 0;

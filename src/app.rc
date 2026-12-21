@@ -3,10 +3,14 @@
 #include "version.h"
 
 IDI_APP    ICON "../res/app.ico"
-IDI_IDLE   ICON "../res/idle.ico"
-IDI_ACTIVE ICON "../res/active.ico"
-IDI_PAUSED ICON "../res/paused.ico"
-IDI_STERR  ICON "../res/error.ico"
+IDI_IDLE     ICON "../res/tray_idle_dark.ico"
+IDI_ACTIVE   ICON "../res/tray_active_dark.ico"
+IDI_PAUSED   ICON "../res/tray_paused_dark.ico"
+IDI_STERR    ICON "../res/tray_error_dark.ico"
+IDI_IDLE_L   ICON "../res/tray_idle_light.ico"
+IDI_ACTIVE_L ICON "../res/tray_active_light.ico"
+IDI_PAUSED_L ICON "../res/tray_paused_light.ico"
+IDI_STERR_L  ICON "../res/tray_error_light.ico"
 
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
