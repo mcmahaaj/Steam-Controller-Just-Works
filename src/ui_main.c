@@ -23,7 +23,7 @@
 /* clickable things */
 enum { HIT_NONE, HIT_SEG0, HIT_SEG1, HIT_SEG2, HIT_RUMBLE, HIT_MAPPING, HIT_AUTOSTART, HIT_UPDATES,
        HIT_PART, HIT_TAB, HIT_CHIP, HIT_SUB, HIT_PICK, HIT_CAPTURE, HIT_SHEET_DONE, HIT_SHEET_RESET, HIT_SHEET_RESETALL,
-       HIT_RESET_ASK, HIT_RESET_YES, HIT_RESET_NO };
+       HIT_RESET_ASK, HIT_RESET_YES, HIT_RESET_NO, HIT_TURN_OFF, HIT_AUTOOFF };
 #define KEY(id, arg) (((id) << 12) | ((arg) & 0xFFF))   /* one int per clickable thing */
 
 typedef struct { int key; float x, y, w, h; } Hit;
@@ -43,6 +43,7 @@ static wchar_t   g_update_text[128];
 static ULONGLONG g_rumble_flash;
 static ULONGLONG g_check_clicked;     /* keep "Checking..." up for a moment so people see it happen */
 static int       g_upd_phase, g_upd_progress;
+static int       g_auto_off;
 static int       g_confirm_reset;      /* 0 no, 1 = asking from the main screen, 2 = asking in the buttons panel */      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
 
 /* ------------------------------------------------------------------ palette (ARGB) */
@@ -677,8 +678,27 @@ static void draw_settings(float y)
     /* row 3: reset everything (asks first) */
     rr(L + 20, y + 150, Wd - 40, 1, 0, C_CARD_EDGE, 0);
     float r3 = y + 160;
-    if (g_confirm_reset == 1) confirm_bar(L + 20, r3, L"Reset every button and setting to default?");
-    else ui_button(HIT_RESET_ASK, L + 20, r3, 200, 32, L"Reset all settings", false);
+    if (g_confirm_reset == 1) { confirm_bar(L + 20, r3, L"Reset every button and setting to default?"); return; }
+    ui_button(HIT_RESET_ASK, L + 20, r3, 170, 32, L"Reset all settings", false);
+
+    /* auto turn-off: segmented, right side */
+    static const int mins[] = { 0, 10, 15, 30 };
+    static const wchar_t *lbl[] = { L"Never", L"10 min", L"15 min", L"30 min" };
+    float oe = 66, aw = oe * 4, ax = L + Wd - 20 - aw;
+    text(ax - 170, r3, 160, 32, L"Turn off when not used", f_body, C_TEXT2, AL_RIGHT);
+    rr(ax, r3, aw, 32, 10, C_WELL, C_WELL_EDGE);
+    for (int i = 0; i < 4; i++) {
+        bool sel = g_auto_off == mins[i];
+        add_hit(HIT_AUTOOFF, mins[i], ax + oe * i, r3, oe, 32);
+        if (sel) {
+            GpPath *p = rr_path(ax + oe * i + 3, r3 + 3, oe - 6, 26, 8);
+            fill_path_vgrad(p, r3, r3 + 32, A(255, 0x3AADFF), C_ACCENT);
+            GdipDeletePath(p);
+        } else if (g_hover == KEY(HIT_AUTOOFF, mins[i])) {
+            rr(ax + oe * i + 3, r3 + 3, oe - 6, 26, 8, A(255, 0x262A31), 0);
+        }
+        text(ax + oe * i, r3, oe, 32, lbl[i], f_small, sel ? C_WHITE : C_TEXT2, AL_CENTER);
+    }
 }
 
 /* ------------------------------------------------------------------ remapping, in place
@@ -1006,7 +1026,25 @@ static void paint(HWND h)
     ARGB dot = !g_live.driver_ok ? C_RED : g_live.connected ? C_GREEN : C_GREY;
     glow(36, 38, 18, (dot & 0x00FFFFFF) | 0x70000000);
     circle(36, 38, 6, dot, 0);
-    text(54, 20, W_CLIENT - 80, 34, g_live.status, f_title, C_TEXT, AL_LEFT);
+    text(54, 20, W_CLIENT - (g_live.connected ? 200 : 80), 34, g_live.status, f_title, C_TEXT, AL_LEFT);
+    if (g_live.connected) {
+        /* power button: turns the controller off (the Steam button turns it back on) */
+        float bx = W_CLIENT - 24 - 132, by = 24;
+        bool hov = g_hover == KEY(HIT_TURN_OFF, 0);
+        add_hit(HIT_TURN_OFF, 0, bx, by, 132, 30);
+        GpPath *p = rr_path(bx, by, 132, 30, 15);
+        fill_path(p, hov ? A(255, 0x3A2A2E) : A(255, 0x23262D));
+        stroke_path(p, hov ? A(255, 0xFF6B6F) : C_KEY_EDGE, 1.0f);
+        GdipDeletePath(p);
+        /* power symbol */
+        GpPen *pen; GdipCreatePen1(hov ? A(255, 0xFF6B6F) : C_TEXT2, 1.8f, UnitPixel, &pen);
+        GdipSetPenStartCap(pen, LineCapRound); GdipSetPenEndCap(pen, LineCapRound);
+        float cx = bx + 20, cy = by + 15;
+        GdipDrawArc(G, pen, cx - 6.5f, cy - 6, 13, 13, -60, 300);
+        GdipDrawLine(G, pen, cx, cy - 8, cx, cy - 1);
+        GdipDeletePen(pen);
+        text(bx + 30, by, 98, 30, L"Turn off", f_body, hov ? C_TEXT : C_TEXT2, AL_CENTER);
+    }
     wchar_t sub[200];
     swprintf(sub, 200, L"%ls", g_live.battery);   /* trackpad mode lives in the Trackpads switch below */
     text(54, 52, W_CLIENT - 80, 22, sub, f_small, C_DIM, AL_LEFT);
@@ -1050,6 +1088,7 @@ static void refresh_settings(void)
 {
     g_pad_mode = app_pad_mode();
     g_autostart_on = app_autostart();
+    g_auto_off = app_auto_off();
     g_update_ready = app_update_ready();
     g_upd_phase = updater_phase();
     g_upd_progress = updater_progress();
@@ -1078,12 +1117,15 @@ static void activate(int key)
     case HIT_SHEET_RESET: if (g_sel >= 0) assign(g_sel, default_target(g_sel)); break;
     case HIT_SHEET_RESETALL: g_confirm_reset = 2; break;      /* asks first */
     case HIT_RESET_ASK:      g_confirm_reset = 1; break;
+    case HIT_TURN_OFF:       app_turn_off_controller(); break;
+    case HIT_AUTOOFF:        app_set_auto_off(arg); break;
     case HIT_RESET_NO:       g_confirm_reset = 0; break;
     case HIT_RESET_YES:
         mapping_reset(); mapping_save(); app_mapping_changed();
         if (g_confirm_reset == 1) {           /* from the main screen: every setting, not just buttons */
             app_set_pad_mode(0);
             app_set_autostart(true);
+            app_set_auto_off(0);
         }
         g_confirm_reset = 0;
         break;
