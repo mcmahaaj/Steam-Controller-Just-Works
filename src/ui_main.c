@@ -702,9 +702,15 @@ static int default_target(int s)
     return 0;
 }
 
+/* pulses while hovered, and keeps pulsing while it's the one being edited */
 static bool part_selected(const char *id)
 {
-    return g_sheet && g_sel >= 0 && g_sel == src(id);
+    if (g_sheet && g_sel >= 0 && g_sel == src(id)) return true;
+    if ((g_hover >> 12) == HIT_PART) {
+        int p = g_hover & 0xFFF;
+        if (p >= 0 && p < NPARTS && !strcmp(PARTS[p].src, id)) return true;
+    }
+    return false;
 }
 
 static bool remapped(int s) { return s >= 0 && g_map[s] != default_target(s); }
@@ -767,17 +773,6 @@ static void open_sheet(int s)
     }
 }
 
-/* part outline in window coordinates (for hover / selection rings) */
-static void ring_part(int p, ARGB c, float width)
-{
-    const Part *pt = &PARTS[p];
-    GpPath *path;
-    if (pt->round) { GdipCreatePath(FillModeWinding, &path); GdipAddPathEllipse(path, pt->x - 3, pt->y - 3, pt->w + 6, pt->h + 6); }
-    else path = rr_path(pt->x - 3, pt->y - 3, pt->w + 6, pt->h + 6, 10);
-    stroke_path(path, c, width);
-    GdipDeletePath(path);
-}
-
 /* called inside draw_controller, in controller coordinates */
 static void draw_part_marks(void)
 {
@@ -792,7 +787,7 @@ static void draw_part_marks(void)
             circle(pt->x + pt->w - (pt->round ? 4 : 0), pt->y + (pt->round ? 4 : 0), 4.5f, C_ACCENT_HI, A(255, 0x101215));
         }
         bool sel = g_sheet && g_sel >= 0 && (g_sel == s || g_sel == s2);
-        if (!sel && p == hov_part) ring_part(p, A(0x90, 0xFFFFFF), 1.4f);   /* selected parts are filled instead */
+        (void)sel; (void)hov_part;   /* hovered / selected parts pulse (drawn lit), no outlines */
     }
 }
 
@@ -1096,7 +1091,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 if (!busy) g_check_clicked = 0;
             }
             if (g_rumble_flash && GetTickCount64() - g_rumble_flash > 600) { g_rumble_flash = 0; dirty = true; }
-            if (g_sheet && (g_sel >= 0 || g_capture)) dirty = true;   /* pulse the selected part */
+            if ((g_sheet && (g_sel >= 0 || g_capture)) || (g_hover >> 12) == HIT_PART) dirty = true;   /* keep the pulse moving */
             if (dirty) InvalidateRect(h, NULL, FALSE);
         }
         return 0;
