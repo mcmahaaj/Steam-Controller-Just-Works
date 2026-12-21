@@ -50,7 +50,7 @@
 #define STEAM_VIRTUAL_PID 0x11FF
 
 enum { ID_STATUS = 100, ID_BATTERY, ID_FIX_DRIVER, ID_AUTOSTART, ID_PAUSE_STEAM,
-       ID_MAPPING, ID_UPDATE_STATUS, ID_CHECK_UPDATES, ID_TEST, ID_LOG, ID_QUIT };
+       ID_MAPPING, ID_UPDATE_STATUS, ID_CHECK_UPDATES, ID_TEST, ID_LOG, ID_QUIT, ID_TURN_OFF };
 
 typedef enum { ST_IDLE, ST_ACTIVE, ST_PAUSED, ST_ERROR } AppState;
 
@@ -464,6 +464,7 @@ static void open_pad(SDL_JoystickID id)
     p->gp = SDL_OpenGamepad(id);
     if (!p->gp) { applog("SDL_OpenGamepad failed: %s", SDL_GetError()); return; }
     p->id = id;
+    g_last_pad_input = SDL_GetTicks();
 
     p->target = vigem_target_x360_alloc();
     VIGEM_ERROR e = vigem_target_add(g_vigem, p->target);
@@ -565,6 +566,22 @@ void app_get_live(LiveState *ls)
     SDL_GetGamepadTouchpadFinger(g, 1, 0, &ls->rpad, &ls->rpx, &ls->rpy, &pr);
     ls->out = p->last_out;
 }
+
+/* Turn the controller off, like Steam's "Turn off controller": a power-off feature
+   report (same message format SDL uses for the controller's settings). It can't be
+   turned back on from the PC: the Steam button or the cable wakes it. */
+void app_turn_off_controller(void)
+{
+    Uint8 buf[64] = { 1, 0x9F, 0x04, 'o', 'f', 'f', '!' };
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (!g_pads[i].gp) continue;
+        bool ok = SDL_SendGamepadEffect(g_pads[i].gp, buf, sizeof(buf));
+        applog(ok ? "Sent turn-off to the controller" : "Turn-off failed: %s", SDL_GetError());
+    }
+}
+
+int  app_auto_off(void) { return (int)reg_get(L"AutoOffMinutes", 0); }
+void app_set_auto_off(int minutes) { reg_set(L"AutoOffMinutes", (DWORD)minutes); g_last_pad_input = SDL_GetTicks(); }
 
 void app_rumble_test(void)
 {
@@ -720,6 +737,7 @@ static void show_menu(void)
     AppendMenuW(m, MF_STRING | (g_opt_pause_steam ? MF_CHECKED : 0), ID_PAUSE_STEAM, L"Let Steam handle Steam games");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_TEST, L"Open (status and controller test)...");
+    AppendMenuW(m, MF_STRING | (pad_count() ? 0 : MF_GRAYED), ID_TURN_OFF, L"Turn off controller");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open troubleshooting log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_UPDATE_STATUS, updater_status());
@@ -749,6 +767,7 @@ static void show_menu(void)
         break;
     case ID_LOG:  ShellExecuteW(NULL, L"open", g_log_path, NULL, NULL, SW_SHOWNORMAL); break;
     case ID_QUIT: g_quit = true; break;
+    case ID_TURN_OFF: app_turn_off_controller(); break;
     }
     tray_update();
 }
@@ -795,6 +814,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 }
             } else {
                 g_no_pad_since = 0;
+            }
+            DWORD off_min = reg_get(L"AutoOffMinutes", 0);
+            if (off_min && pad_count() && SDL_GetTicks() - g_last_pad_input > (Uint64)off_min * 60000) {
+                applog("Not used for %lu minutes: turning the controller off", off_min);
+                app_turn_off_controller();
+                g_last_pad_input = SDL_GetTicks();
             }
             if (g_update_pending && idle_enough_to_restart()) {
                 applog("Update: restarting now (controller idle)");
@@ -1048,6 +1073,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
             if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
                 open_pad(ev.gdevice.which);
                 changed = true;
+            } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN ||
+                       ev.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
+                       (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (ev.gaxis.value > 8000 || ev.gaxis.value < -8000))) {
+                g_last_pad_input = SDL_GetTicks();     /* someone is using it (for auto turn-off / updates) */
             } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) {
                 Pad *p = find_pad(ev.gdevice.which);
                 if (p) {

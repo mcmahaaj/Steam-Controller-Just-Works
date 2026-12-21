@@ -101,6 +101,9 @@ typedef struct {
 
 void app_get_live(LiveState *ls);
 void app_rumble_test(void);
+void app_turn_off_controller(void);
+int  app_auto_off(void);              /* minutes without use before turning off, 0 = never */
+void app_set_auto_off(int minutes);
 int  app_pad_mode(void);                 /* 0 auto, 1 always mouse, 2 always controller */
 void app_set_pad_mode(int m);
 bool app_autostart(void);
