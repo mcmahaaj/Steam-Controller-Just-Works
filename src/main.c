@@ -572,7 +572,8 @@ void app_set_autostart(bool on) { autostart_set(on); }
 void app_open_mapping(void) { ui_open_mapping(g_inst); }
 const wchar_t *app_update_status(void) { return updater_status(); }
 bool app_update_ready(void) { return updater_update_ready(); }
-static void restart_for_update(void) { g_restart_for_update = true; g_quit = true; }
+static bool g_reopen_window;
+static void restart_for_update(void) { g_reopen_window = ui_main_is_open(); g_restart_for_update = true; g_quit = true; }
 /* "Check for updates" turns into "Restart now" once an update is waiting. */
 void app_check_updates(void) { if (updater_update_ready()) restart_for_update(); else updater_check_now(); }
 
@@ -584,9 +585,9 @@ static bool idle_enough_to_restart(void)
     if (pad_count() == 0) return true;
     if (g_game_front || g_steam_game_front) return false;
     Uint64 now = SDL_GetTicks();
-    if (now - g_last_pad_input < 60000) return false;
+    if (now - g_last_pad_input < 20000) return false;
     LASTINPUTINFO li = { sizeof(li) };
-    if (GetLastInputInfo(&li) && GetTickCount() - li.dwTime < 60000) return false;
+    if (GetLastInputInfo(&li) && GetTickCount() - li.dwTime < 20000) return false;
     return true;
 }
 
@@ -814,7 +815,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         ui_main_open(g_inst);
         return 0;
     case WM_APP_UPDATE_READY:
-        g_update_pending = true;   /* restart as soon as no controller is in use */
+        g_update_pending = true;   /* restart as soon as that can't interrupt anything */
+        if (idle_enough_to_restart()) {
+            applog("Update: restarting now (nothing in use)");
+            restart_for_update();
+        } else {
+            wchar_t msg[200];
+            swprintf(msg, 200, L"Version %ls is downloaded. It installs itself the next time you're not playing "
+                               L"(takes 2 seconds). No need to turn anything off.", (const wchar_t *)wp);
+            balloon(L"Update ready", msg);
+        }
         return 0;
     case WM_ENDSESSION:
         if (wp) { close_all(); g_quit = true; }
@@ -924,10 +934,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     updater_start(g_hwnd);
     if (wcsstr(cmdline, L"--updated")) {
         wchar_t msg[128];
-        swprintf(msg, 128, L"Updated to version %ls. Nothing else to do.", APP_VERSION_STR_W);
+        swprintf(msg, 128, L"Updated to version %ls. All done, nothing else to do.", APP_VERSION_STR_W);
         balloon(APP_NAME, msg);
     }
-    if (!reg_get(L"ShownWelcome", 0) || (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--updated"))) {
+    if (!reg_get(L"ShownWelcome", 0) || wcsstr(cmdline, L"--show") || (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--updated"))) {
         reg_set(L"ShownWelcome", 1);
         ui_main_open(g_inst);      /* first run, or opened from the Start menu: show what's going on */
     }
@@ -982,7 +992,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     if (g_restart_for_update) {
         wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
         GetModuleFileNameW(NULL, exe, MAX_PATH);       /* now the new version on disk */
-        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --updated", exe);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --updated%ls", exe, g_reopen_window ? L" --show" : L"");
         STARTUPINFOW si = { sizeof(si) };
         PROCESS_INFORMATION pi;
         if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
