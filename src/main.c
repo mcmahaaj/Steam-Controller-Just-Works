@@ -859,6 +859,33 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* Windows caches shortcut icons (Start menu, pinned taskbar), so after the icon
+   changes an old one can linger. Once per version, ask Windows to refresh them. */
+static void refresh_icons_once(void)
+{
+    wchar_t done[32] = L"";
+    DWORD sz = sizeof(done);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\SCJustWorks", L"IconsRefreshedFor", RRF_RT_REG_SZ, NULL, done, &sz);
+    if (!wcscmp(done, APP_VERSION_STR_W)) return;
+    wchar_t cmd[] = L"ie4uinit.exe -show";
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, exe, NULL);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\SCJustWorks", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"IconsRefreshedFor", 0, REG_SZ, (const BYTE *)APP_VERSION_STR_W, (DWORD)((wcslen(APP_VERSION_STR_W) + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+    applog("Asked Windows to refresh cached icons");
+}
+
 /* ----------------------------------------------------------------- main */
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
@@ -954,6 +981,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     open_all();
     tray_update();
     updater_cleanup_old_files();
+    refresh_icons_once();
     updater_start(g_hwnd);
     if (wcsstr(cmdline, L"--updated")) {
         wchar_t msg[128];
