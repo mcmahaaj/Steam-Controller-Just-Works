@@ -17,7 +17,7 @@
 
 /* layout in 96-dpi units */
 #define W_CLIENT     760
-#define H_CLIENT     650
+#define H_CLIENT     686
 
 /* clickable things */
 enum { HIT_NONE, HIT_SEG0, HIT_SEG1, HIT_SEG2, HIT_RUMBLE, HIT_MAPPING, HIT_AUTOSTART, HIT_UPDATES, HIT_COUNT };
@@ -128,15 +128,6 @@ static void circle(float cx, float cy, float r, ARGB fill, ARGB edge)
     GdipDeletePath(p);
 }
 
-static void circle_vgrad(float cx, float cy, float r, ARGB top, ARGB bot, ARGB edge)
-{
-    GpPath *p; GdipCreatePath(FillModeWinding, &p);
-    GdipAddPathEllipse(p, cx - r, cy - r, 2 * r, 2 * r);
-    fill_path_vgrad(p, cy - r, cy + r, top, bot);
-    if (edge) stroke_path(p, edge, 1.0f);
-    GdipDeletePath(p);
-}
-
 /* soft radial glow, for lit buttons */
 static void glow(float cx, float cy, float r, ARGB c)
 {
@@ -184,213 +175,262 @@ static float text_width(const wchar_t *t, GpFont *f)
 
 /* ------------------------------------------------------------------ the controller */
 
-/* Outline of the left half, as a start point and cubic bezier segments
-   (c1, c2, end). The right half is the mirror image. */
-static const float BODY_START[2] = { 380, 150 };
+/* The controller is drawn in its own coordinate space (about 540 x 400, center
+   x = 395), traced from the real Steam Controller's layout: D-pad top left, ABXY
+   top right, two sticks in the middle, two tilted square trackpads on a lower
+   plate, a round Steam button and small pill buttons. Line-art style: light
+   outlines on a dark body; anything pressed fills in blue. */
+#define CX       395.0f
+#define CTL_S    0.86f                      /* scale onto the window */
+#define CTL_X    (W_CLIENT / 2.0f - CX * CTL_S)
+#define CTL_Y    (86.0f - 20.0f * CTL_S)
+
+#define C_LINE     A(0xD0, 0xB9CCE2)        /* outline color */
+#define C_LINE_DIM A(0x70, 0xB9CCE2)
+#define C_FACE     A(255, 0x20242B)         /* unlit button face */
+
+static GraphicsState g_gs[4];
+static int g_gsn;
+static void push(void)                  { GdipSaveGraphics(G, &g_gs[g_gsn++]); }
+static void pop(void)                   { GdipRestoreGraphics(G, g_gs[--g_gsn]); }
+static void move(float x, float y)      { GdipTranslateWorldTransform(G, x, y, MatrixOrderPrepend); }
+static void zoom(float s)               { GdipScaleWorldTransform(G, s, s, MatrixOrderPrepend); }
+static void turn(float deg)             { GdipRotateWorldTransform(G, deg, MatrixOrderPrepend); }
+
+/* Left half of the outline: start point, then cubic beziers (c1, c2, end).
+   The right half is the mirror image around CX. */
+static const float BODY_START[2] = { 395, 60 };
 static const float BODY_SEGS[][6] = {
-    { 300, 150, 250, 150, 214, 150 },     /* top edge */
-    { 150, 150, 102, 170,  92, 226 },     /* left shoulder */
-    {  82, 282,  96, 362, 128, 396 },     /* outside of the grip */
-    { 152, 422, 218, 424, 244, 398 },     /* bottom of the grip */
-    { 266, 376, 286, 344, 322, 336 },     /* inside of the grip */
-    { 346, 331, 366, 330, 380, 330 },     /* to the middle */
+    { 330,  60, 272,  60, 236,  62 },     /* top edge */
+    { 206,  63, 190,  72, 180,  95 },     /* top-left corner */
+    { 165, 130, 140, 220, 130, 300 },     /* side, widening into the grip */
+    { 122, 365, 128, 420, 150, 442 },     /* outside of the grip */
+    { 170, 460, 212, 457, 223, 438 },     /* bottom of the grip */
+    { 238, 405, 245, 370, 285, 364 },     /* inside of the grip */
+    { 320, 360, 370, 360, 395, 360 },     /* bottom edge to the middle */
 };
 #define NSEG (int)(sizeof(BODY_SEGS) / sizeof(BODY_SEGS[0]))
 
-static GpPath *body_path(float ox, float oy)
+static GpPath *body_path(float oy)
 {
     GpPath *p; GdipCreatePath(FillModeWinding, &p);
     float px = BODY_START[0], py = BODY_START[1];
     for (int i = 0; i < NSEG; i++) {
         const float *s = BODY_SEGS[i];
-        GdipAddPathBezier(p, px + ox, py + oy, s[0] + ox, s[1] + oy, s[2] + ox, s[3] + oy, s[4] + ox, s[5] + oy);
+        GdipAddPathBezier(p, px, py + oy, s[0], s[1] + oy, s[2], s[3] + oy, s[4], s[5] + oy);
         px = s[4]; py = s[5];
     }
-    /* walk back up the right side: mirror each segment, in reverse */
-    const float m = (float)W_CLIENT;
+    const float m = 2 * CX;   /* mirror: x -> m - x, walking back up the right side */
     for (int i = NSEG - 1; i >= 0; i--) {
         const float *s = BODY_SEGS[i];
         float sx = i ? BODY_SEGS[i - 1][4] : BODY_START[0], sy = i ? BODY_SEGS[i - 1][5] : BODY_START[1];
-        GdipAddPathBezier(p, m - s[4] + ox, s[5] + oy, m - s[2] + ox, s[3] + oy, m - s[0] + ox, s[1] + oy, m - sx + ox, sy + oy);
+        GdipAddPathBezier(p, m - s[4], s[5] + oy, m - s[2], s[3] + oy, m - s[0], s[1] + oy, m - sx, sy + oy);
     }
     GdipClosePathFigure(p);
     return p;
 }
 
-static void key_pill(float x, float y, float w, float h, const wchar_t *t, bool lit, GpFont *f)
+/* an outlined shape that fills blue while pressed */
+static void lit_path(GpPath *p, bool lit, float y0, float y1)
 {
-    if (lit) glow_rect(x, y, w, h, h / 2, C_ACCENT);
-    GpPath *p = rr_path(x, y, w, h, h / 2);
-    if (lit) fill_path_vgrad(p, y, y + h, C_ACCENT_HI, C_ACCENT);
-    else     fill_path_vgrad(p, y, y + h, A(255, 0x383D48), C_KEY);
-    stroke_path(p, lit ? C_ACCENT_HI : C_KEY_EDGE, 1.0f);
+    if (lit) fill_path_vgrad(p, y0, y1, C_ACCENT_HI, C_ACCENT);
+    else     fill_path(p, C_FACE);
+    stroke_path(p, lit ? C_ACCENT_HI : C_LINE, 1.4f);
+}
+
+static void pill(float cx, float cy, float w, float h, const wchar_t *t, bool lit)
+{
+    if (lit) glow_rect(cx - w / 2, cy - h / 2, w, h, h / 2, C_ACCENT);
+    GpPath *p = rr_path(cx - w / 2, cy - h / 2, w, h, h / 2);
+    lit_path(p, lit, cy - h / 2, cy + h / 2);
     GdipDeletePath(p);
-    if (t) text(x, y, w, h, t, f ? f : f_key, lit ? C_WHITE : C_TEXT2, AL_CENTER);
+    if (t) text(cx - w / 2 - 10, cy - h / 2 - 14, w + 20, 12, t, f_tiny, lit ? C_ACCENT_HI : C_DIM, AL_CENTER);
 }
 
 static void face_button(float cx, float cy, float r, const wchar_t *t, bool lit)
 {
     if (lit) glow(cx, cy, r * 2.2f, A(0x90, 0x1A9FFF));
-    if (lit) circle_vgrad(cx, cy, r, C_ACCENT_HI, C_ACCENT, C_ACCENT_HI);
-    else     circle_vgrad(cx, cy, r, A(255, 0x3B404B), C_KEY, C_KEY_EDGE);
+    GpPath *p; GdipCreatePath(FillModeWinding, &p);
+    GdipAddPathEllipse(p, cx - r, cy - r, 2 * r, 2 * r);
+    lit_path(p, lit, cy - r, cy + r);
+    GdipDeletePath(p);
     text(cx - r, cy - r, 2 * r, 2 * r, t, f_keybig, lit ? C_WHITE : C_TEXT2, AL_CENTER);
 }
 
 static void dpad(float cx, float cy)
 {
-    const float a = 19, t = 20;   /* arm offset, thickness */
-    rr(cx - t / 2 - 4, cy - a - t / 2 - 4, t + 8, 2 * a + t + 8, 9, C_WELL, 0);
-    rr(cx - a - t / 2 - 4, cy - t / 2 - 4, 2 * a + t + 8, t + 8, 9, C_WELL, 0);
-    struct { const char *id; float x, y; } arms[] = {
-        { "up",    cx - t / 2,     cy - a - t / 2 },
-        { "down",  cx - t / 2,     cy + a - t / 2 },
-        { "left",  cx - a - t / 2, cy - t / 2 },
-        { "right", cx + a - t / 2, cy - t / 2 },
+    const float t = 26, a = 39;    /* arm thickness, half span */
+    /* one cross outline, then each arm lights up on its own */
+    GpPath *p; GdipCreatePath(FillModeWinding, &p);
+    GpPath *v = rr_path(cx - t / 2, cy - a, t, 2 * a, 5), *h = rr_path(cx - a, cy - t / 2, 2 * a, t, 5);
+    fill_path(v, C_FACE); fill_path(h, C_FACE);
+    stroke_path(v, C_LINE, 1.4f); stroke_path(h, C_LINE, 1.4f);
+    rr(cx - t / 2 + 0.8f, cy - t / 2 - 2, t - 1.6f, t + 4, 0, C_FACE, 0);     /* hide the inner crossing lines */
+    rr(cx - t / 2 - 2, cy - t / 2 + 0.8f, t + 4, t - 1.6f, 0, C_FACE, 0);
+    GdipDeletePath(v); GdipDeletePath(h); GdipDeletePath(p);
+    struct { const char *id; float x, y, w, hh; const wchar_t *g; } arm[] = {
+        { "up",    cx - t / 2, cy - a,     t, a - t / 2, L"\x25B4" },
+        { "down",  cx - t / 2, cy + t / 2, t, a - t / 2, L"\x25BE" },
+        { "left",  cx - a,     cy - t / 2, a - t / 2, t, L"\x25C2" },
+        { "right", cx + t / 2, cy - t / 2, a - t / 2, t, L"\x25B8" },
     };
-    rr(cx - t / 2, cy - t / 2, t, t, 2, C_KEY, 0);
-    static const wchar_t *glyph[] = { L"\x25B4", L"\x25BE", L"\x25C2", L"\x25B8" };
     for (int i = 0; i < 4; i++) {
-        bool lit = on(arms[i].id);
-        if (lit) glow(arms[i].x + t / 2, arms[i].y + t / 2, t * 1.4f, A(0x90, 0x1A9FFF));
-        rr(arms[i].x, arms[i].y, t, t, 5, lit ? C_ACCENT : C_KEY, lit ? C_ACCENT_HI : C_KEY_EDGE);
-        text(arms[i].x, arms[i].y, t, t, glyph[i], f_small, lit ? C_WHITE : C_DIM, AL_CENTER);
+        bool lit = on(arm[i].id);
+        if (lit) {
+            glow(arm[i].x + arm[i].w / 2, arm[i].y + arm[i].hh / 2, 26, A(0x90, 0x1A9FFF));
+            rr(arm[i].x + 1.5f, arm[i].y + 1.5f, arm[i].w - 3, arm[i].hh - 3, 4, C_ACCENT, 0);
+        }
+        text(arm[i].x, arm[i].y, arm[i].w, arm[i].hh, arm[i].g, f_small, lit ? C_WHITE : C_LINE_DIM, AL_CENTER);
     }
 }
 
 static void stick(float cx, float cy, float x, float y, bool click)
 {
-    const float well = 33, cap = 20, travel = 12;
-    circle(cx, cy + 2, well + 1, A(0x60, 0x000000), 0);              /* shadow */
-    circle(cx, cy, well, C_WELL, C_WELL_EDGE);
-    if (click) circle(cx, cy, well - 3, 0, C_ACCENT);
+    /* the real sticks read as two thin concentric rings around a cap */
+    if (click) glow(cx, cy, 52, A(0x80, 0x1A9FFF));
+    circle(cx, cy, 34, C_FACE, click ? C_ACCENT_HI : C_LINE);
+    circle(cx, cy, 29, 0, click ? C_ACCENT : C_LINE_DIM);
+    const float travel = 9;
     float px = cx + x * travel, py = cy + y * travel;
-    if (click) glow(px, py, cap * 2.0f, A(0x90, 0x1A9FFF));
-    circle(px, py + 3, cap, A(0x80, 0x000000), 0);
-    if (click) circle_vgrad(px, py, cap, C_ACCENT_HI, C_ACCENT, C_ACCENT_HI);
-    else       circle_vgrad(px, py, cap, A(255, 0x4A505C), A(255, 0x2A2E36), A(255, 0x575E6B));
-    circle(px, py, cap - 6, 0, click ? A(0x80, 0xFFFFFF) : A(0x50, 0x000000));   /* concave ring */
+    GpPath *p; GdipCreatePath(FillModeWinding, &p);
+    GdipAddPathEllipse(p, px - 21, py - 21, 42, 42);
+    if (click) fill_path_vgrad(p, py - 21, py + 21, C_ACCENT_HI, C_ACCENT);
+    else       fill_path_vgrad(p, py - 21, py + 21, A(255, 0x343944), A(255, 0x23272E));
+    stroke_path(p, click ? C_ACCENT_HI : C_LINE, 1.4f);
+    GdipDeletePath(p);
+    circle(px, py, 15, 0, click ? A(0x90, 0xFFFFFF) : C_LINE_DIM);
 }
 
-static void trackpad(float cx, float cy, float size, bool touch, float fx, float fy, bool click)
+static void trackpad(float cx, float cy, float angle, bool touch, float fx, float fy, bool click)
 {
-    float x = cx - size / 2, y = cy - size / 2;
-    if (click) glow_rect(x, y, size, size, 16, C_ACCENT);
-    GpPath *p = rr_path(x, y, size, size, 16);
-    fill_path_vgrad(p, y, y + size, A(255, 0x15171C), A(255, 0x1B1E24));
-    stroke_path(p, click ? C_ACCENT : C_WELL_EDGE, click ? 2.0f : 1.0f);
+    const float w = 112, h = 108;
+    push();
+    move(cx, cy); turn(angle);
+    if (click) glow_rect(-w / 2, -h / 2, w, h, 16, C_ACCENT);
+    GpPath *p = rr_path(-w / 2, -h / 2, w, h, 16);
+    fill_path(p, click ? A(0x40, 0x1A9FFF) : C_FACE);
+    stroke_path(p, click ? C_ACCENT_HI : C_LINE, click ? 2.2f : 1.4f);
     GdipDeletePath(p);
-    /* faint grid so it reads as a touch surface */
-    for (int i = 1; i < 4; i++) {
-        float t = size * i / 4.0f;
-        rr(x + t, y + 10, 0.7f, size - 20, 0, A(0x12, 0xFFFFFF), 0);
-        rr(x + 10, y + t, size - 20, 0.7f, 0, A(0x12, 0xFFFFFF), 0);
-    }
     if (touch) {
-        float dx = x + 6 + fx * (size - 12), dy = y + 6 + fy * (size - 12);
-        glow(dx, dy, 18, A(0xB0, 0x1A9FFF));
-        circle(dx, dy, 6, C_ACCENT_HI, C_WHITE);
+        float dx = -w / 2 + 8 + fx * (w - 16), dy = -h / 2 + 8 + fy * (h - 16);
+        glow(dx, dy, 22, A(0xC0, 0x1A9FFF));
+        circle(dx, dy, 7, C_ACCENT_HI, C_WHITE);
     }
+    pop();
 }
 
 static void trigger(float x, float y, float w, float h, float v, const wchar_t *t, bool right)
 {
     if (v > 1) v = 1;
     GpPath *p = rr_path(x, y, w, h, 10);
-    fill_path_vgrad(p, y, y + h, A(255, 0x2E323B), A(255, 0x1F2228));
-    stroke_path(p, C_KEY_EDGE, 1.0f);
+    fill_path(p, C_FACE);
+    stroke_path(p, C_LINE_DIM, 1.2f);
     GdipDeletePath(p);
     if (v > 0.02f) {
-        /* fills from the outside edge inward, like pulling it */
-        float fw = (w - 4) * v;
+        float fw = (w - 4) * v;             /* fills from the outside edge inward */
         float fx = right ? x + w - 2 - fw : x + 2;
         if (v > 0.5f) glow_rect(fx, y + 2, fw, h - 4, 8, C_ACCENT);
         GpPath *q = rr_path(fx, y + 2, fw, h - 4, 8);
         fill_path(q, v > 0.5f ? C_ACCENT : A(0xB0, 0x1A9FFF));
         GdipDeletePath(q);
     }
-    text(x, y, w, 26, t, f_key, v > 0.5f ? C_WHITE : C_TEXT2, AL_CENTER);
+    text(x, y, w, 20, t, f_tiny, v > 0.5f ? C_WHITE : C_TEXT2, AL_CENTER);
 }
 
 static void bumper(float x, float y, float w, float h, const wchar_t *t, bool lit)
 {
     if (lit) glow_rect(x, y, w, h, 10, C_ACCENT);
     GpPath *p = rr_path(x, y, w, h, 12);
-    if (lit) fill_path_vgrad(p, y, y + h, C_ACCENT_HI, C_ACCENT);
-    else     fill_path_vgrad(p, y, y + h, A(255, 0x3A3F4A), A(255, 0x262A31));
-    stroke_path(p, lit ? C_ACCENT_HI : C_KEY_EDGE, 1.0f);
+    lit_path(p, lit, y, y + h);
     GdipDeletePath(p);
-    text(x, y, w, 22, t, f_key, lit ? C_WHITE : C_TEXT2, AL_CENTER);
+    text(x, y, w, 18, t, f_tiny, lit ? C_WHITE : C_TEXT2, AL_CENTER);
 }
 
 static void steam_button(float cx, float cy, bool lit)
 {
-    if (lit) glow(cx, cy, 34, A(0xA0, 0x1A9FFF));
-    circle_vgrad(cx, cy, 17, lit ? C_ACCENT_HI : A(255, 0x3B404B), lit ? C_ACCENT : C_KEY, lit ? C_ACCENT_HI : C_KEY_EDGE);
-    /* a simple mark (ring + dot), not Valve's logo */
-    circle(cx, cy, 8, 0, lit ? C_WHITE : C_TEXT2);
-    circle(cx + 3, cy - 3, 2.6f, lit ? C_WHITE : C_TEXT2, 0);
+    if (lit) glow(cx, cy, 40, A(0xA0, 0x1A9FFF));
+    GpPath *p; GdipCreatePath(FillModeWinding, &p);
+    GdipAddPathEllipse(p, cx - 18, cy - 18, 36, 36);
+    lit_path(p, lit, cy - 18, cy + 18);
+    GdipDeletePath(p);
 }
 
 static void draw_controller(void)
 {
     const bool live = g_live.connected;
-    const float cx = W_CLIENT / 2.0f;
+    push();
+    move(CTL_X, CTL_Y); zoom(CTL_S);
 
-    /* shoulders sit behind the body */
-    trigger(118, 100, 150, 44, live ? g_live.lt : 0, L"LT", false);
-    trigger(W_CLIENT - 268, 100, 150, 44, live ? g_live.rt : 0, L"RT", true);
-    bumper(104, 126, 186, 46, L"LB", live && on("lb"));
-    bumper(W_CLIENT - 290, 126, 186, 46, L"RB", live && on("rb"));
+    /* triggers and bumpers peek out above the top corners */
+    trigger(170, 20, 118, 34, live ? g_live.lt : 0, L"LT", false);
+    trigger(2 * CX - 288, 20, 118, 34, live ? g_live.rt : 0, L"RT", true);
+    bumper(186, 42, 104, 34, L"LB", live && on("lb"));
+    bumper(2 * CX - 290, 42, 104, 34, L"RB", live && on("rb"));
 
-    /* body: soft shadow, gradient fill, highlight rim */
-    GpPath *sh = body_path(0, 10);
-    fill_path(sh, A(0x70, 0x000000));
+    /* body */
+    GpPath *sh = body_path(8);
+    fill_path(sh, A(0x60, 0x000000));
     GdipDeletePath(sh);
-    GpPath *b = body_path(0, 0);
-    fill_path_vgrad(b, 150, 424, C_BODY_TOP, C_BODY_BOT);
-    stroke_path(b, C_BODY_EDGE, 1.2f);
+    GpPath *b = body_path(0);
+    fill_path_vgrad(b, 60, 460, A(255, 0x2A2F38), A(255, 0x1A1D23));
+    stroke_path(b, C_LINE, 1.8f);
     GdipDeletePath(b);
 
-    /* d-pad, sticks, face buttons */
-    dpad(170, 214);
-    stick(270, 206, live ? g_live.lx : 0, live ? g_live.ly : 0, live && on("l3"));
-    stick(W_CLIENT - 270, 206, live ? g_live.rx : 0, live ? g_live.ry : 0, live && on("r3"));
-    float ax = W_CLIENT - 170, ay = 214, d = 25;
-    face_button(ax, ay + d, 14, L"A", live && on("a"));
-    face_button(ax + d, ay, 14, L"B", live && on("b"));
-    face_button(ax - d, ay, 14, L"X", live && on("x"));
-    face_button(ax, ay - d, 14, L"Y", live && on("y"));
+    /* the lower plate the trackpads sit on */
+    GpPath *plate; GdipCreatePath(FillModeWinding, &plate);
+    GdipAddPathBezier(plate, 262, 186, 230, 186, 206, 200, 198, 238);
+    GdipAddPathLine(plate, 198, 238, 190, 330);
+    GdipAddPathBezier(plate, 190, 330, 188, 348, 205, 356, 230, 356);
+    GdipAddPathLine(plate, 230, 356, 2 * CX - 230, 356);
+    GdipAddPathBezier(plate, 2 * CX - 230, 356, 2 * CX - 205, 356, 2 * CX - 188, 348, 2 * CX - 190, 330);
+    GdipAddPathLine(plate, 2 * CX - 190, 330, 2 * CX - 198, 238);
+    GdipAddPathBezier(plate, 2 * CX - 198, 238, 2 * CX - 206, 200, 2 * CX - 230, 186, 2 * CX - 262, 186);
+    GdipClosePathFigure(plate);
+    fill_path(plate, A(0x30, 0x000000));
+    stroke_path(plate, C_LINE_DIM, 1.2f);
+    GdipDeletePath(plate);
 
-    /* middle */
-    key_pill(cx - 62, 176, 42, 18, L"View", live && on("view"), f_tiny);
-    key_pill(cx + 20, 176, 42, 18, L"Menu", live && on("menu"), f_tiny);
-    steam_button(cx, 222, live && on("steam"));
-    key_pill(cx - 16, 254, 32, 14, L"\x2022\x2022\x2022", live && on("qam"), f_tiny);
+    /* top row */
+    dpad(228, 130);
+    pill(298, 94, 34, 14, NULL, live && on("view"));
+    pill(2 * CX - 298 + 2, 94, 34, 14, NULL, live && on("menu"));
+    circle(CX, 94, 3, live ? C_GREEN : C_LINE_DIM, 0);              /* status light */
+    steam_button(CX, 131, live && on("steam"));
+    float ax = 563, ay = 130, d = 31;
+    face_button(ax, ay + d, 16, L"A", live && on("a"));
+    face_button(ax + d, ay, 16, L"B", live && on("b"));
+    face_button(ax - d, ay, 16, L"X", live && on("x"));
+    face_button(ax, ay - d, 16, L"Y", live && on("y"));
 
-    /* trackpads */
-    trackpad(250, 292, 76, live && g_live.lpad, g_live.lpx, g_live.lpy, live && on("lpad_click"));
-    trackpad(W_CLIENT - 250, 292, 76, live && g_live.rpad, g_live.rpx, g_live.rpy, live && on("rpad_click"));
+    /* sticks */
+    stick(316, 168, live ? g_live.lx : 0, live ? g_live.ly : 0, live && on("l3"));
+    stick(2 * CX - 316 + 3, 168, live ? g_live.rx : 0, live ? g_live.ry : 0, live && on("r3"));
 
-    /* back buttons are on the back of the grips: shown as small pills there */
-    key_pill(116, 344, 40, 18, L"L4", live && on("l4"), f_tiny);
-    key_pill(142, 372, 40, 18, L"L5", live && on("l5"), f_tiny);
-    key_pill(W_CLIENT - 156, 344, 40, 18, L"R4", live && on("r4"), f_tiny);
-    key_pill(W_CLIENT - 182, 372, 40, 18, L"R5", live && on("r5"), f_tiny);
+    /* trackpads, tilted outward like the real ones */
+    trackpad(294, 272, 6, live && g_live.lpad, g_live.lpx, g_live.lpy, live && on("lpad_click"));
+    trackpad(2 * CX - 294, 272, -6, live && g_live.rpad, g_live.rpx, g_live.rpy, live && on("rpad_click"));
+    pill(CX, 272, 44, 18, NULL, live && on("qam"));                 /* the "..." button */
+
+    /* back buttons are on the back of the grips: shown on the grips, labeled */
+    pill(178, 392, 34, 14, L"L4", live && on("l4"));
+    pill(186, 426, 34, 14, L"L5", live && on("l5"));
+    pill(2 * CX - 178, 392, 34, 14, L"R4", live && on("r4"));
+    pill(2 * CX - 186, 426, 34, 14, L"R5", live && on("r5"));
 
     if (!live) {
-        /* dim it and say what to do */
-        GpPath *veil = body_path(0, 0);
-        fill_path(veil, A(0xC0, 0x0E1014));
+        GpPath *veil = body_path(0);
+        fill_path(veil, A(0xC8, 0x0E1014));
         GdipDeletePath(veil);
         const wchar_t *t1 = g_live.driver_ok ? L"Turn on your controller" : L"One more setup step";
         const wchar_t *t2 = g_live.driver_ok
             ? L"Press the Steam button, or plug in a USB cable."
             : L"Right-click the tray icon and choose \"Fix it\".";
         const wchar_t *t3 = g_live.driver_ok ? L"It connects by itself, before or after this app starts." : L"";
-        text(0, 198, W_CLIENT, 34, t1, f_title, C_TEXT, AL_CENTER);
-        text(0, 232, W_CLIENT, 22, t2, f_body, C_TEXT2, AL_CENTER);
-        text(0, 254, W_CLIENT, 22, t3, f_small, C_DIM, AL_CENTER);
+        text(0, 200, 2 * CX, 36, t1, f_title, C_TEXT, AL_CENTER);
+        text(0, 238, 2 * CX, 24, t2, f_body, C_TEXT2, AL_CENTER);
+        text(0, 262, 2 * CX, 22, t3, f_small, C_DIM, AL_CENTER);
     }
+    pop();
 }
 
 /* "Games see": what the virtual Xbox pad is sending, as little chips */
@@ -507,7 +547,7 @@ static void draw_settings(float y)
     text(tx + tw + 10, r2, 160, 34, L"Start with Windows", f_body, g_hover == HIT_AUTOSTART ? C_TEXT : C_TEXT2, AL_LEFT);
 
     float bw = 150;
-    text(L + 240, r2, Wd - 240 - 20 - bw - 12, 34, g_update_text, f_small, g_update_ready ? C_ACCENT_HI : C_DIM, AL_RIGHT);
+    text(L + 215, r2, Wd - 215 - 20 - bw - 12, 34, g_update_text, f_small, g_update_ready ? C_ACCENT_HI : C_DIM, AL_RIGHT);
     ui_button(HIT_UPDATES, L + Wd - 20 - bw, r2, bw, 34, g_update_ready ? L"Restart to update" : L"Check for updates", g_update_ready);
 }
 
@@ -533,7 +573,7 @@ static void paint(HWND h)
     GdipAddPathRectangle(bg, -1, -1, W_CLIENT + 2, H_CLIENT + 2);
     fill_path_vgrad(bg, 0, H_CLIENT, C_BG_TOP, C_BG_BOT);
     GdipDeletePath(bg);
-    glow(W_CLIENT / 2.0f, 270, 330, A(0x22, 0x1A9FFF));   /* faint light behind the controller */
+    glow(W_CLIENT / 2.0f, 280, 340, A(0x22, 0x1A9FFF));   /* faint light behind the controller */
 
     /* header */
     ARGB dot = !g_live.driver_ok ? C_RED : g_live.connected ? C_GREEN : C_GREY;
@@ -545,12 +585,12 @@ static void paint(HWND h)
     text(54, 52, W_CLIENT - 80, 22, sub, f_small, C_DIM, AL_LEFT);
 
     draw_controller();
-    draw_games_see(434);
-    draw_settings(468);
+    draw_games_see(470);
+    draw_settings(504);
 
     wchar_t ver[64];
     swprintf(ver, 64, L"Version %ls", APP_VERSION_STR_W);
-    text(0, 628, W_CLIENT - 26, 16, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
+    text(0, 664, W_CLIENT - 26, 16, ver, f_tiny, A(255, 0x5A606C), AL_RIGHT);
 
     GdipDeleteGraphics(G);
     G = NULL;

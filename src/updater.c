@@ -317,7 +317,7 @@ static void check_once(void)
 {
     static const int mine[3] = { APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH };
     if (g_ready) {   /* already installed; nothing to do until the app restarts */
-        set_status(L"Update %ls ready", g_new_version);
+        set_status(L"Update %ls ready: installs when you're not playing", g_new_version);
         return;
     }
     Buf rel;
@@ -376,7 +376,7 @@ static void check_once(void)
         wcsncpy(g_new_version, wtag, 31);
         InterlockedExchange(&g_ready, 1);
         applog("Update: installed %ls, will restart when the controller is idle", wtag);
-        set_status(L"Update %ls ready", wtag);
+        set_status(L"Update %ls ready: installs when you're not playing", wtag);
         PostMessageW(g_notify, WM_APP_UPDATE_READY, (WPARAM)g_new_version, 0);
     } else {
         set_status(L"Updates: version %ls found but couldn't install, will retry", wtag);
