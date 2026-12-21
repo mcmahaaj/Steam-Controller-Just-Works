@@ -43,6 +43,9 @@ the app goes quiet so Steam Input handles it and you never get double input.
 ## Building locally (Linux)
 `sudo apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis` then `sh build.sh`.
 
+## Code signing and privacy
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md). The only network traffic is the update check against this repo's GitHub releases.
+
 ## Credits
 SDL3 (zlib), ViGEmClient (MIT) and the ViGEmBus driver (BSD-3) by Nefarius. See THIRD_PARTY_NOTICES.txt.
 Not affiliated with Valve.

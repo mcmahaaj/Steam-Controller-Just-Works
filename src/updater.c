@@ -231,7 +231,27 @@ static bool swap_in(const wchar_t **names, Buf *files, int count)
         if (had && !MoveFileExW(cur, old, MOVEFILE_REPLACE_EXISTING)) break;
         if (!MoveFileExW(nw, cur, MOVEFILE_REPLACE_EXISTING)) { if (had) MoveFileExW(old, cur, MOVEFILE_REPLACE_EXISTING); break; }
     }
-    if (done == count) return true;
+    if (done == count) {
+        /* Antivirus can quarantine a freshly written exe a moment later. Make sure the new
+           files are still there before we commit to restarting; otherwise put the old ones back. */
+        Sleep(3000);
+        bool all_there = true;
+        for (int k = 0; k < count; k++) {
+            swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[k]);
+            HANDLE f = CreateFileW(cur, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            if (f == INVALID_HANDLE_VALUE) { all_there = false; break; }
+            LARGE_INTEGER sz; GetFileSizeEx(f, &sz); CloseHandle(f);
+            if ((DWORD)sz.QuadPart != files[k].len) { all_there = false; break; }
+        }
+        if (all_there) return true;
+        applog("Update: new files vanished after install (antivirus?), restoring the old version");
+        for (int k = 0; k < count; k++) {
+            swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[k]);
+            swprintf(old, MAX_PATH, L"%ls\\%ls.old", dir, names[k]);
+            MoveFileExW(old, cur, MOVEFILE_REPLACE_EXISTING);
+        }
+        return false;
+    }
     applog("Update: swap failed at %ls (error %lu), rolling back", names[done], GetLastError());
     for (int k = 0; k < done; k++) {
         swprintf(cur, MAX_PATH, L"%ls\\%ls", dir, names[k]);

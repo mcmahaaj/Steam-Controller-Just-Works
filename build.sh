@@ -15,9 +15,10 @@ $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno
     -Ithird_party/SDL3/include -Ithird_party/ViGEmClient/include src/main.c -o "$OUT/main.o"
 $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-old-style-declaration -municode -c -Ithird_party/SDL3/include -Ithird_party/ViGEmClient/include src/mapping.c -o "$OUT/mapping.o"
 $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-old-style-declaration -municode -c -Ithird_party/SDL3/include -Ithird_party/ViGEmClient/include src/ui.c -o "$OUT/ui.o"
+$CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-old-style-declaration -municode -c -Ithird_party/SDL3/include -Ithird_party/ViGEmClient/include src/ui_main.c -o "$OUT/ui_main.o"
 $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -municode -c src/updater.c -o "$OUT/updater.o"
 $CXX -municode -mwindows -static -static-libgcc -static-libstdc++ -o "$OUT/SCJustWorks.exe" \
-     "$OUT/main.o" "$OUT/mapping.o" "$OUT/ui.o" "$OUT/updater.o" "$OUT/vigem.o" "$OUT/app.res.o" \
+     "$OUT/main.o" "$OUT/mapping.o" "$OUT/ui.o" "$OUT/ui_main.o" "$OUT/updater.o" "$OUT/vigem.o" "$OUT/app.res.o" \
      third_party/SDL3/lib/libSDL3.dll.a -lsetupapi -lwinmm -lshell32 -luser32 -ladvapi32 -lwinhttp -lbcrypt
 x86_64-w64-mingw32-strip "$OUT/SCJustWorks.exe"
 cp third_party/SDL3/bin/SDL3.dll "$OUT/"

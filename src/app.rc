@@ -20,6 +20,8 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
+      VALUE "CompanyName", "mcmahaaj (github.com/mcmahaaj/Steam-Controller-Just-Works)"
+      VALUE "LegalCopyright", "Copyright (c) 2026 mcmahaaj. MIT License."
       VALUE "FileDescription", "Steam Controller Just Works"
       VALUE "ProductName", "Steam Controller Just Works"
       VALUE "FileVersion", APP_VERSION_STR

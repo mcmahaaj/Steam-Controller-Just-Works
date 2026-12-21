@@ -19,6 +19,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -76,6 +77,9 @@ static bool          g_hint_shown;
 enum { HW_PUCK = 1, HW_USB = 2, HW_BT = 4 };
 static bool          g_restart_for_update;
 static HANDLE       g_mutex;
+static bool          g_game_front;      /* a fullscreen app (probably a game) is in front */
+static int           g_pad_mode;        /* trackpads: 0 smart, 1 always mouse, 2 always controller */
+#define WM_APP_SHOW_WINDOW (WM_APP + 3)
 
 static void open_all(void);
 
@@ -492,7 +496,9 @@ void app_mapping_changed(void)
 static void update_pad(Pad *p)
 {
     XUSB_REPORT r;
-    int pressed = mapping_apply(p, &r, g_steam_game_front);   /* Steam Input has Steam games */
+    bool game = g_pad_mode == 2 || (g_pad_mode == 0 && g_game_front);
+    int pressed = mapping_apply(p, &r, g_steam_game_front, game);   /* Steam Input has Steam games */
+    p->last_out = r;
     if (pressed >= 0) ui_mapping_focus_source(pressed);
 
     if (!p->have_last || memcmp(&r, &p->last, sizeof(r)) != 0) {
@@ -511,6 +517,59 @@ static void update_pad(Pad *p)
         p->rumble_sent_at = now;
     }
 }
+
+/* ------------------------------------------------- main window API */
+
+void app_get_live(LiveState *ls)
+{
+    ZeroMemory(ls, sizeof(*ls));
+    ls->driver_ok = g_vigem_ok;
+    status_text(ls->status, 128);
+    battery_text(ls->battery, 64);
+    bool game = g_pad_mode == 2 || (g_pad_mode == 0 && g_game_front);
+    if (g_steam_game_front) wcscpy(ls->mode, L"Steam game in front: Steam is handling the controller");
+    else wcscpy(ls->mode, game ? L"Game mode: trackpads act like a controller" : L"Desktop mode: trackpads act like a mouse");
+    Pad *p = NULL;
+    for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) { p = &g_pads[i]; break; }
+    if (!p) return;
+    ls->connected = true;
+    SDL_Gamepad *g = p->gp;
+    for (int s = 0; s < g_num_sources && s < MAX_SOURCES; s++) {
+        const Source *src = &g_sources[s];
+        if (src->kind == SK_BUTTON) ls->down[s] = SDL_GetGamepadButton(g, (SDL_GamepadButton)src->sdl);
+        else if (src->kind == SK_TRIGGER) ls->down[s] = SDL_GetGamepadAxis(g, (SDL_GamepadAxis)src->sdl) > 16000;
+    }
+    ls->lt = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f;
+    ls->rt = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f;
+    ls->lx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
+    ls->ly = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
+    ls->rx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f;
+    ls->ry = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f;
+    float pr;
+    SDL_GetGamepadTouchpadFinger(g, 0, 0, &ls->lpad, &ls->lpx, &ls->lpy, &pr);
+    SDL_GetGamepadTouchpadFinger(g, 1, 0, &ls->rpad, &ls->rpx, &ls->rpy, &pr);
+    ls->out = p->last_out;
+}
+
+void app_rumble_test(void)
+{
+    for (int i = 0; i < MAX_PADS; i++)
+        if (g_pads[i].gp) SDL_RumbleGamepad(g_pads[i].gp, 0xC000, 0xC000, 500);
+}
+
+int  app_pad_mode(void) { return g_pad_mode; }
+void app_set_pad_mode(int m)
+{
+    if (m < 0 || m > 2) return;
+    app_mapping_changed();
+    g_pad_mode = m;
+    reg_set(L"TrackpadMode", (DWORD)m);
+}
+bool app_autostart(void) { return autostart_enabled(); }
+void app_set_autostart(bool on) { autostart_set(on); }
+void app_open_mapping(void) { ui_open_mapping(g_inst); }
+const wchar_t *app_update_status(void) { return updater_status(); }
+void app_check_updates(void) { updater_check_now(); }
 
 /* ------------------------------------------------- Steam / Steamless check */
 
@@ -627,7 +686,7 @@ static void show_menu(void)
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING | (g_opt_pause_steam ? MF_CHECKED : 0), ID_PAUSE_STEAM, L"Let Steam handle Steam games");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, ID_TEST, L"Test my controller...");
+    AppendMenuW(m, MF_STRING, ID_TEST, L"Open (status and controller test)...");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open troubleshooting log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_UPDATE_STATUS, updater_status());
@@ -649,7 +708,7 @@ static void show_menu(void)
         reg_set(L"LetSteamHandleSteamGames", g_opt_pause_steam);
         break;
     case ID_MAPPING: ui_open_mapping(g_inst); break;
-    case ID_TEST: ShellExecuteW(NULL, L"open", L"control.exe", L"joy.cpl", NULL, SW_SHOWNORMAL); break;
+    case ID_TEST: ui_main_open(g_inst); break;
     case ID_CHECK_UPDATES: updater_check_now(); break;
     case ID_LOG:  ShellExecuteW(NULL, L"open", g_log_path, NULL, NULL, SW_SHOWNORMAL); break;
     case ID_QUIT: g_quit = true; break;
@@ -668,10 +727,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_TRAY:
         switch (LOWORD(lp)) {
-        case WM_CONTEXTMENU:   /* right click */
-        case NIN_SELECT:       /* left click */
-        case NIN_KEYSELECT:
+        case WM_CONTEXTMENU:   /* right click: the menu */
             show_menu();
+            break;
+        case NIN_SELECT:       /* left click: the main window */
+        case NIN_KEYSELECT:
+            ui_main_open(g_inst);
             break;
         case NIN_BALLOONUSERCLICK:   /* clicking the "one more step" bubble fixes it directly */
             if (!g_vigem_ok) run_driver_setup();
@@ -701,12 +762,34 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_update_pending && pad_count() == 0) { g_restart_for_update = true; g_quit = true; }
             tray_update();
         } else if (wp == TIMER_FOREGROUND) {
+            QUERY_USER_NOTIFICATION_STATE qs;
+            bool fs = SUCCEEDED(SHQueryUserNotificationState(&qs)) &&
+                      (qs == QUNS_BUSY || qs == QUNS_RUNNING_D3D_FULL_SCREEN || qs == QUNS_PRESENTATION_MODE);
+            if (!fs) {
+                /* borderless fullscreen windows don't always count as "busy" */
+                HWND fg = GetForegroundWindow();
+                wchar_t cls[64] = L"";
+                if (fg) GetClassNameW(fg, cls, 64);
+                if (fg && wcscmp(cls, L"Progman") && wcscmp(cls, L"WorkerW") && wcscmp(cls, L"Shell_TrayWnd")) {
+                    RECT wr; MONITORINFO mi = { sizeof(mi) };
+                    if (GetWindowRect(fg, &wr) && GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi))
+                        fs = wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+                             wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+                }
+            }
+            if (fs != g_game_front) {
+                g_game_front = fs;
+                applog(fs ? "Fullscreen app in front: trackpads act like a controller" : "Desktop in front: trackpads act like a mouse");
+            }
             bool front = g_opt_pause_steam && foreground_is_steam_game();
             if (front != g_steam_game_front) {
                 g_steam_game_front = front;
                 applog(front ? "Steam game in front: letting Steam handle the controller" : "Non-Steam app in front: Xbox pad active");
             }
         }
+        return 0;
+    case WM_APP_SHOW_WINDOW:
+        ui_main_open(g_inst);
         return 0;
     case WM_APP_UPDATE_READY:
         g_update_pending = true;   /* restart as soon as no controller is in use */
@@ -751,10 +834,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     }
     g_mutex = mtx;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        /* Already running. If the user launched it by hand, tell them where it lives. */
-        if (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--quiet"))
-            MessageBoxW(NULL, L"Steam Controller Just Works is already running.\n\n"
-                              L"Look for the little controller icon next to the clock.", APP_NAME, MB_ICONINFORMATION);
+        /* Already running. If the user opened it by hand, show the running copy's window. */
+        if (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--quiet")) {
+            HWND other = FindWindowW(L"SCJustWorksWnd", NULL);
+            if (other) {
+                DWORD pid = 0; GetWindowThreadProcessId(other, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(other, WM_APP_SHOW_WINDOW, 0, 0);
+            }
+        }
         return 0;
     }
 
@@ -765,6 +853,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
     g_opt_pause_steam    = reg_get(L"LetSteamHandleSteamGames", 1) != 0;
     mapping_load();
+    g_pad_mode = (int)reg_get(L"TrackpadMode", 0);
     if (wcsstr(cmdline, L"--enable-autostart")) autostart_set(true);
 
     WNDCLASSEXW wc = { sizeof(wc) };
@@ -816,6 +905,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         swprintf(msg, 128, L"Updated to version %ls. Nothing else to do.", APP_VERSION_STR_W);
         balloon(APP_NAME, msg);
     }
+    if (!reg_get(L"ShownWelcome", 0) || (!wcsstr(cmdline, L"--startup") && !wcsstr(cmdline, L"--updated"))) {
+        reg_set(L"ShownWelcome", 1);
+        ui_main_open(g_inst);      /* first run, or opened from the Start menu: show what's going on */
+    }
     SetTimer(g_hwnd, TIMER_HOUSEKEEP, 2000, NULL);
     SetTimer(g_hwnd, TIMER_FOREGROUND, 300, NULL);
 
@@ -823,7 +916,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) g_quit = true;
-            if (ui_is_dialog_message(&msg)) continue;
+            if (ui_is_dialog_message(&msg) || ui_main_dialog_message(&msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
