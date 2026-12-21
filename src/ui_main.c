@@ -987,7 +987,7 @@ static void paint(HWND h)
     circle(36, 38, 6, dot, 0);
     text(54, 20, W_CLIENT - 80, 34, g_live.status, f_title, C_TEXT, AL_LEFT);
     wchar_t sub[200];
-    swprintf(sub, 200, L"%ls%ls%ls", g_live.battery, g_live.battery[0] ? L"   \x00B7   " : L"", g_live.mode);
+    swprintf(sub, 200, L"%ls", g_live.battery);   /* trackpad mode lives in the Trackpads switch below */
     text(54, 52, W_CLIENT - 80, 22, sub, f_small, C_DIM, AL_LEFT);
 
     draw_controller();
