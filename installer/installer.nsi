@@ -30,6 +30,8 @@ SetCompressor /SOLID lzma
 BrandingText "${APPNAME} ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
+VIAddVersionKey "CompanyName" "mcmahaaj"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 mcmahaaj. MIT License."
 VIAddVersionKey "FileDescription" "${APPNAME} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"

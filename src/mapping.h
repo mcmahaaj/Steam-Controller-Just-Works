@@ -19,7 +19,10 @@ typedef struct {
 /* ---------------------------------------------------------------- targets */
 typedef enum {
     TT_NONE, TT_XBTN, TT_XLT, TT_XRT, TT_MOUSEBTN, TT_WHEEL, TT_KEYS,
-    TT_LSTICK, TT_RSTICK, TT_MOUSEMOVE, TT_SCROLL, TT_WASD, TT_ARROWS, TT_DPAD
+    TT_LSTICK, TT_RSTICK, TT_MOUSEMOVE, TT_SCROLL, TT_WASD, TT_ARROWS, TT_DPAD,
+    TT_AUTO_MOUSEBTN,      /* mouse button on the desktop, nothing in games */
+    TT_AUTO_MOUSE_RSTICK,  /* mouse on the desktop, Xbox right stick in games */
+    TT_AUTO_SCROLL_DPAD    /* scroll on the desktop, click-to-press D-pad in games */
 } TType;
 
 typedef struct {
@@ -68,6 +71,8 @@ typedef struct {
     Uint64         rumble_sent_at;
     Uint64         last_tick;
     bool           pressed[MAX_SOURCES];
+    bool           auto_mouse_down[MAX_SOURCES];
+    XUSB_REPORT    last_out;        /* for the input tester */
     Uint64         repeat_at[MAX_SOURCES];
     AnalogState    an[MAX_SOURCES];
 } Pad;
@@ -76,8 +81,38 @@ typedef struct {
    any keyboard / mouse input. If `quiet` is set, everything is released and
    the report stays neutral. Returns a bitmask-free index of a source that was
    just pressed (or -1), so the mapping window can jump to it. */
-int  mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet);
+int  mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet, bool game);
 void mapping_release_all(Pad *p);
+
+/* Live view for the main window's input tester. */
+typedef struct {
+    bool        connected;
+    bool        driver_ok;
+    wchar_t     status[128];
+    wchar_t     battery[64];
+    wchar_t     mode[64];
+    bool        down[MAX_SOURCES];       /* buttons / triggers past halfway, by source index */
+    float       lt, rt;                  /* 0..1 */
+    float       lx, ly, rx, ry;          /* -1..1, y down + */
+    bool        lpad, rpad;              /* finger on trackpad */
+    float       lpx, lpy, rpx, rpy;      /* 0..1 */
+    XUSB_REPORT out;                     /* what games see */
+} LiveState;
+
+void app_get_live(LiveState *ls);
+void app_rumble_test(void);
+int  app_pad_mode(void);                 /* 0 auto, 1 always mouse, 2 always controller */
+void app_set_pad_mode(int m);
+bool app_autostart(void);
+void app_set_autostart(bool on);
+void app_open_mapping(void);
+const wchar_t *app_update_status(void);
+void app_check_updates(void);
+
+/* main window (ui_main.c) */
+void ui_main_open(HINSTANCE inst);
+bool ui_main_is_open(void);
+bool ui_main_dialog_message(MSG *msg);
 
 /* main.c: call after g_map changes so held keys get released */
 void app_mapping_changed(void);

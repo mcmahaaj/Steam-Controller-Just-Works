@@ -30,12 +30,12 @@ const Source g_sources[] = {
     { "r4",     L"Back button R4",            SK_BUTTON,  SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,  "xbox_b" },
     { "l5",     L"Back button L5",            SK_BUTTON,  SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,   "xbox_x" },
     { "r5",     L"Back button R5",            SK_BUTTON,  SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,  "xbox_y" },
-    { "lpad_click", L"Left trackpad click",   SK_BUTTON,  SDL_GAMEPAD_BUTTON_TOUCHPAD,       "mouse_right" },
-    { "rpad_click", L"Right trackpad click",  SK_BUTTON,  SDL_GAMEPAD_BUTTON_MISC2,          "mouse_left" },
+    { "lpad_click", L"Left trackpad click",   SK_BUTTON,  SDL_GAMEPAD_BUTTON_TOUCHPAD,       "auto_rclick" },
+    { "rpad_click", L"Right trackpad click",  SK_BUTTON,  SDL_GAMEPAD_BUTTON_MISC2,          "auto_lclick" },
     { "lstick", L"Left stick",                SK_STICK,   SDL_GAMEPAD_AXIS_LEFTX,            "left_stick" },
     { "rstick", L"Right stick",               SK_STICK,   SDL_GAMEPAD_AXIS_RIGHTX,           "right_stick" },
-    { "lpad",   L"Left trackpad (touch)",     SK_PAD,     0,                                 "scroll" },
-    { "rpad",   L"Right trackpad (touch)",    SK_PAD,     1,                                 "mouse" },
+    { "lpad",   L"Left trackpad (touch)",     SK_PAD,     0,                                 "auto_lpad" },
+    { "rpad",   L"Right trackpad (touch)",    SK_PAD,     1,                                 "auto_rpad" },
 };
 const int g_num_sources = sizeof(g_sources) / sizeof(g_sources[0]);
 
@@ -48,6 +48,8 @@ const int g_num_sources = sizeof(g_sources) / sizeof(g_sources[0]);
 
 const Target g_button_targets[] = {
     { "none", L"(does nothing)", TT_NONE, 0, {0} },
+    { "auto_lclick", L"Smart: left click on desktop, nothing in games",  TT_AUTO_MOUSEBTN, 0, {0} },
+    { "auto_rclick", L"Smart: right click on desktop, nothing in games", TT_AUTO_MOUSEBTN, 1, {0} },
     XB("xbox_a", L"Xbox A", XUSB_GAMEPAD_A),
     XB("xbox_b", L"Xbox B", XUSB_GAMEPAD_B),
     XB("xbox_x", L"Xbox X", XUSB_GAMEPAD_X),
@@ -141,6 +143,8 @@ const int g_num_button_targets = sizeof(g_button_targets) / sizeof(g_button_targ
 
 const Target g_analog_targets[] = {
     { "none",        L"(does nothing)",           TT_NONE,      0, {0} },
+    { "auto_rpad",   L"Smart: mouse on desktop, right stick in games", TT_AUTO_MOUSE_RSTICK, 0, {0} },
+    { "auto_lpad",   L"Smart: scroll on desktop, D-pad (click) in games", TT_AUTO_SCROLL_DPAD, 0, {0} },
     { "left_stick",  L"Xbox left stick",          TT_LSTICK,    0, {0} },
     { "right_stick", L"Xbox right stick",         TT_RSTICK,    0, {0} },
     { "dpad",        L"Xbox D-pad",               TT_DPAD,      0, {0} },
@@ -342,9 +346,13 @@ void mapping_release_all(Pad *p)
                 a->dir[d] = false;
             }
             a->ax = a->ay = 0; a->was_touch = false;
-        } else if (p->pressed[s]) {
-            target_edge(t, false);
+        } else {
+            if (p->pressed[s]) target_edge(t, false);
             p->pressed[s] = false;
+            if (p->auto_mouse_down[s]) {
+                p->auto_mouse_down[s] = false;
+                mouse_button(t->v >= 0 && t->v < 5 ? t->v : 0, false);
+            }
         }
     }
 }
@@ -376,7 +384,7 @@ static bool read_vector(SDL_Gamepad *g, int s, float *x, float *y, bool *touch, 
     return true;
 }
 
-int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet)
+int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet, bool game)
 {
     SDL_Gamepad *g = p->gp;
     int just_pressed = -1;
@@ -410,6 +418,11 @@ int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet)
             if (down && !p->pressed[s]) just_pressed = s;
 
             switch (t->type) {
+            case TT_AUTO_MOUSEBTN: {
+                bool want = down && (game ? p->auto_mouse_down[s] : true);   /* a held click finishes even if a game pops up */
+                if (want != p->auto_mouse_down[s]) { mouse_button(t->v, want); p->auto_mouse_down[s] = want; }
+                break;
+            }
             case TT_XBTN: if (down) buttons |= (USHORT)t->v; break;
             case TT_XLT:  if (analog > lt) lt = analog; break;
             case TT_XRT:  if (analog > rt) rt = analog; break;
@@ -435,7 +448,19 @@ int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet)
         bool is_pad = src->kind == SK_PAD;
         float mag = sqrtf(x * x + y * y);
 
-        switch (t->type) {
+        TType tt = t->type;
+        if (tt == TT_AUTO_MOUSE_RSTICK) tt = game ? TT_RSTICK : TT_MOUSEMOVE;
+        bool click_dpad = false;
+        if (tt == TT_AUTO_SCROLL_DPAD) {
+            if (game) { tt = TT_DPAD; click_dpad = true; } else tt = TT_SCROLL;
+        }
+        if (click_dpad) {
+            /* only while the pad is clicked in, like Steam's default */
+            SDL_GamepadButton clickbtn = src->sdl == 0 ? SDL_GAMEPAD_BUTTON_TOUCHPAD : SDL_GAMEPAD_BUTTON_MISC2;
+            if (!SDL_GetGamepadButton(g, clickbtn)) { active = false; mag = 0; }
+        }
+
+        switch (tt) {
         case TT_LSTICK: lx += x; ly += y; break;
         case TT_RSTICK: rx += x; ry += y; break;
 
@@ -451,11 +476,11 @@ int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet)
                 want[2] = deg > 112.5f || deg < -112.5f;   /* left */
                 want[3] = deg > -67.5f && deg < 67.5f;     /* right */
             }
-            if (t->type == TT_DPAD) {
+            if (tt == TT_DPAD) {
                 static const USHORT m[4] = { XUSB_GAMEPAD_DPAD_UP, XUSB_GAMEPAD_DPAD_DOWN, XUSB_GAMEPAD_DPAD_LEFT, XUSB_GAMEPAD_DPAD_RIGHT };
                 for (int d = 0; d < 4; d++) if (want[d]) buttons |= m[d];
             } else {
-                const BYTE *k = t->type == TT_WASD ? wasd_keys : arrow_keys;
+                const BYTE *k = tt == TT_WASD ? wasd_keys : arrow_keys;
                 for (int d = 0; d < 4; d++) if (want[d] != a->dir[d]) { key_press(k[d], want[d]); a->dir[d] = want[d]; }
             }
             break;
