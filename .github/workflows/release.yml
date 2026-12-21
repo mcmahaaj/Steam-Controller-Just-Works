@@ -1,11 +1,12 @@
 name: Build and release
 
-# Push a tag like v1.2.1 and this builds the app, the installer and the
-# checksums, then publishes a GitHub release. Installed copies of the app
-# pick the release up automatically within a few hours.
+# Bump the version in src/version.h and push to main. This builds the app,
+# the installer and the checksums, then publishes a GitHub release tagged
+# vX.Y.Z (only if that version hasn't been released yet). Installed copies
+# of the app pick the release up automatically within a few hours.
 on:
   push:
-    tags: ['v*.*.*']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -22,13 +23,17 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis
 
-      - name: Check the tag matches src/version.h
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Read version and see if it's new
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           V=$(sed -n 's/#define APP_VERSION_STR *"\(.*\)"/\1/p' src/version.h)
-          if [ "v$V" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match version.h ($V). Bump src/version.h first."
-            exit 1
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"; echo "v$V is already released, building only."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"; echo "v$V is new, will release."
           fi
 
       - name: Build
@@ -43,19 +48,20 @@ jobs:
           ls -la
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.ver.outputs.new == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "$TAG" --target "$GITHUB_SHA" \
             build/SCJustWorks-Setup.exe build/SCJustWorks-Setup.exe.sha256 \
             build/SCJustWorks.exe build/SCJustWorks.exe.sha256 \
             build/SDL3.dll build/SDL3.dll.sha256 \
-            --title "Steam Controller Just Works ${GITHUB_REF_NAME}" \
+            --title "Steam Controller Just Works $TAG" \
             --notes "Download **SCJustWorks-Setup.exe** and run it. Already installed? You don't need to do anything: the app updates itself."
 
-      - name: Keep build output (manual runs)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Keep build output
+        if: steps.ver.outputs.new != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: build
