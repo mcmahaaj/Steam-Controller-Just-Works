@@ -721,7 +721,7 @@ static void show_menu(void)
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open troubleshooting log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_UPDATE_STATUS, updater_status());
-    AppendMenuW(m, MF_STRING, ID_CHECK_UPDATES, updater_update_ready() ? L"Restart now to finish the update" : L"Check for updates now");
+    AppendMenuW(m, MF_STRING, ID_CHECK_UPDATES, updater_update_ready() ? L"Install the update now (2 seconds)" : L"Check for updates...");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit");
 
@@ -740,7 +740,11 @@ static void show_menu(void)
         break;
     case ID_MAPPING: ui_open_mapping(g_inst); break;
     case ID_TEST: ui_main_open(g_inst); break;
-    case ID_CHECK_UPDATES: app_check_updates(); break;
+    case ID_CHECK_UPDATES:
+        /* show it happening: open the window, where the update row walks through each step */
+        if (!updater_update_ready()) ui_main_open(g_inst);
+        app_check_updates();
+        break;
     case ID_LOG:  ShellExecuteW(NULL, L"open", g_log_path, NULL, NULL, SW_SHOWNORMAL); break;
     case ID_QUIT: g_quit = true; break;
     }
