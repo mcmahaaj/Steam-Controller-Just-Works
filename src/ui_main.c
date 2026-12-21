@@ -741,6 +741,7 @@ void ui_main_open(HINSTANCE inst)
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+        wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
         wc.hbrBackground = CreateSolidBrush(RGB(0x15, 0x18, 0x1D));
         wc.lpszClassName = L"SCJustWorksMain";
         RegisterClassExW(&wc);
