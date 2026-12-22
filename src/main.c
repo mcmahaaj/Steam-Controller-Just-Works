@@ -662,6 +662,128 @@ static DWORD parent_of(HANDLE snap, DWORD pid, wchar_t *exe, size_t exe_n)
     return 0;
 }
 
+/* ------------------------------------------------- game in front: profiles */
+
+typedef struct { wchar_t exe[64]; wchar_t title[64]; } RecentApp;
+static RecentApp g_recent[10];
+static int g_num_recent;
+
+static bool exe_of_pid(DWORD pid, wchar_t *exe, size_t n)
+{
+    exe[0] = 0;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!ph) return false;
+    wchar_t path[MAX_PATH]; DWORD len = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(ph, 0, path, &len) != 0;
+    CloseHandle(ph);
+    if (!ok) return false;
+    const wchar_t *b = wcsrchr(path, L'\\');
+    b = b ? b + 1 : path;
+    size_t i = 0;
+    for (; b[i] && i < n - 1; i++) exe[i] = (b[i] >= L'A' && b[i] <= L'Z') ? b[i] + 32 : b[i];
+    exe[i] = 0;
+    return true;
+}
+
+typedef struct { DWORD host; DWORD found; } FrameFind;
+static BOOL CALLBACK find_uwp_child(HWND c, LPARAM lp)
+{
+    FrameFind *f = (FrameFind *)lp;
+    DWORD pid = 0; GetWindowThreadProcessId(c, &pid);
+    if (pid && pid != f->host) { f->found = pid; return FALSE; }
+    return TRUE;
+}
+
+/* exe behind a window; Store apps hide behind ApplicationFrameHost */
+static bool window_exe(HWND w, wchar_t *exe, size_t n)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    if (!exe_of_pid(pid, exe, n)) return false;
+    if (!wcscmp(exe, L"applicationframehost.exe")) {
+        FrameFind f = { pid, 0 };
+        EnumChildWindows(w, find_uwp_child, (LPARAM)&f);
+        if (!f.found || !exe_of_pid(f.found, exe, n)) return false;
+    }
+    return true;
+}
+
+static bool not_a_game(const wchar_t *exe)
+{
+    static const wchar_t *skip[] = {
+        L"explorer.exe", L"shellexperiencehost.exe", L"searchhost.exe", L"searchapp.exe", L"startmenuexperiencehost.exe",
+        L"textinputhost.exe", L"lockapp.exe", L"applicationframehost.exe", L"steam.exe", L"steamwebhelper.exe",
+        L"taskmgr.exe", L"systemsettings.exe", L"scjustworks.exe", L"shellhost.exe", L"widgets.exe", L"gamebar.exe",
+        L"openwith.exe", L"rundll32.exe", L"dwm.exe", L"csrss.exe", L"winlogon.exe",
+    };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) if (!wcscmp(exe, skip[i])) return true;
+    return false;
+}
+
+static void note_recent(const wchar_t *exe, HWND w)
+{
+    wchar_t title[64] = L"";
+    GetWindowTextW(w, title, 64);
+    if (!title[0] || not_a_game(exe)) return;
+    int i = 0;
+    while (i < g_num_recent && wcscmp(g_recent[i].exe, exe)) i++;
+    if (i == g_num_recent && g_num_recent < 10) g_num_recent++;
+    if (i >= 10) i = 9;
+    memmove(&g_recent[1], &g_recent[0], sizeof(RecentApp) * i);
+    wcsncpy(g_recent[0].exe, exe, 63); g_recent[0].exe[63] = 0;
+    wcsncpy(g_recent[0].title, title, 63); g_recent[0].title[63] = 0;
+}
+
+typedef struct { wchar_t (*exe)[64]; wchar_t (*title)[64]; int n, max; } AppList;
+static void applist_add(AppList *l, const wchar_t *exe, const wchar_t *title)
+{
+    if (l->n >= l->max || not_a_game(exe)) return;
+    for (int i = 0; i < l->n; i++) if (!wcscmp(l->exe[i], exe)) return;
+    wcsncpy(l->exe[l->n], exe, 63); l->exe[l->n][63] = 0;
+    wcsncpy(l->title[l->n], title, 63); l->title[l->n][63] = 0;
+    l->n++;
+}
+
+static BOOL CALLBACK list_windows(HWND w, LPARAM lp)
+{
+    AppList *l = (AppList *)lp;
+    if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    wchar_t title[64] = L"", exe[64];
+    GetWindowTextW(w, title, 64);
+    if (title[0] && window_exe(w, exe, 64)) applist_add(l, exe, title);
+    return TRUE;
+}
+
+int app_recent_apps(wchar_t (*exe)[64], wchar_t (*title)[64], int max)
+{
+    AppList l = { exe, title, 0, max };
+    for (int i = 0; i < g_num_recent; i++) applist_add(&l, g_recent[i].exe, g_recent[i].title);
+    EnumWindows(list_windows, (LPARAM)&l);
+    return l.n;
+}
+
+/* the profile follows the window in front; our own window keeps whatever is being edited */
+static void follow_foreground_profile(void)
+{
+    static HWND last;
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == last) return;     /* checked every 300 ms: only look again when the window changes */
+    last = fg;
+    DWORD pid = 0; GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) return;
+    wchar_t exe[64] = L"";
+    if (!window_exe(fg, exe, 64)) return;
+    note_recent(exe, fg);
+    if (mapping_auto_profile(exe)) {
+        wchar_t name[64];
+        mapping_profile_name(mapping_profile(), name, 64);
+        applog("Buttons: using \"%ls\"", name);
+        app_mapping_changed();
+        ui_main_profile_changed();
+    }
+}
+
 static bool foreground_is_steam_game(void)
 {
     static DWORD cached_pid;
@@ -846,6 +968,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 g_game_front = fs;
                 applog(fs ? "Fullscreen app in front: trackpads act like a controller" : "Desktop in front: trackpads act like a mouse");
             }
+            follow_foreground_profile();
             bool front = g_opt_pause_steam && foreground_is_steam_game();
             if (front != g_steam_game_front) {
                 g_steam_game_front = front;

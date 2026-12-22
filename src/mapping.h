@@ -48,6 +48,17 @@ extern int g_map[MAX_SOURCES];
 void mapping_load(void);
 void mapping_save(void);
 void mapping_reset(void);
+
+/* Per-game profiles. exe is a file name like "forzahorizon5.exe" ("" = All games). */
+extern int g_pointer_speed;             /* 0 slow, 1 normal, 2 fast (saved per profile) */
+extern int g_stick_dz;                  /* stick drift fix: 0 off, 1 small, 2 big */
+const wchar_t *mapping_profile(void);   /* the one in use and being edited */
+void mapping_profile_name(const wchar_t *exe, wchar_t *out, size_t n);
+bool mapping_use_profile(const wchar_t *exe);    /* true if it changed */
+bool mapping_auto_profile(const wchar_t *exe);   /* the game's profile if it has one, else All games */
+int  mapping_list_profiles(wchar_t (*out)[64], int max);
+void mapping_add_profile(const wchar_t *exe, const wchar_t *name);   /* copies the current buttons */
+void mapping_delete_profile(const wchar_t *exe);
 const Target *mapping_target(int src);
 const Target *targets_for(int src, int *count);
 
@@ -124,3 +135,7 @@ void app_mapping_changed(void);
 /* remapping lives in the main window too */
 void ui_main_open_mapping(HINSTANCE inst);
 void ui_main_focus_source(int src);
+void ui_main_profile_changed(void);     /* repaint after the game in front switched profiles */
+
+/* main.c: apps seen in front recently, newest first, for the "add a game" picker */
+int  app_recent_apps(wchar_t (*exe)[64], wchar_t (*title)[64], int max);
