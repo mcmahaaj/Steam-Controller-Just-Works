@@ -1,6 +1,6 @@
 # Steam Controller Just Works
 
-Makes the **Steam Controller (2026)** work like an Xbox controller in every Windows game:
+Makes the **Steam Controller (2026)** work like an Xbox controller in every game:
 Game Pass, Epic, GOG, emulators, anything. No Steam needed, nothing to configure.
 
 ## Install
