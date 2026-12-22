@@ -506,6 +506,7 @@ static void close_all(void)
 void app_mapping_changed(void)
 {
     for (int i = 0; i < MAX_PADS; i++) if (g_pads[i].gp) mapping_release_all(&g_pads[i]);
+    mapping_release_keys();
 }
 
 static void update_pad(Pad *p)
@@ -764,17 +765,46 @@ int app_recent_apps(wchar_t (*exe)[64], wchar_t (*title)[64], int max)
 }
 
 /* the profile follows the window in front; our own window keeps whatever is being edited */
+/* Emulators built on SDL (Dolphin, RetroArch, Ryujinx, ...) can see the Steam
+   Controller itself as well as our Xbox pad. Picking the Steam Controller there
+   gives double or odd input, so say once which one to pick. */
+static void emulator_tip(const wchar_t *exe)
+{
+    static const struct { const wchar_t *prefix, *name; } emus[] = {
+        { L"dolphin", L"Dolphin" }, { L"retroarch", L"RetroArch" }, { L"ryujinx", L"Ryujinx" }, { L"yuzu", L"yuzu" },
+        { L"suyu", L"suyu" }, { L"citron", L"Citron" }, { L"eden", L"Eden" }, { L"cemu", L"Cemu" }, { L"pcsx2", L"PCSX2" },
+        { L"duckstation", L"DuckStation" }, { L"rpcs3", L"RPCS3" }, { L"ppsspp", L"PPSSPP" }, { L"xemu", L"xemu" },
+        { L"citra", L"Citra" }, { L"lime3ds", L"Lime3DS" }, { L"azahar", L"Azahar" }, { L"melonds", L"melonDS" },
+        { L"mgba", L"mGBA" }, { L"flycast", L"Flycast" }, { L"redream", L"Redream" }, { L"vita3k", L"Vita3K" },
+        { L"shadps4", L"shadPS4" }, { L"bigpemu", L"BigPEmu" }, { L"mesen", L"Mesen" },
+    };
+    for (size_t i = 0; i < sizeof(emus) / sizeof(emus[0]); i++) {
+        if (_wcsnicmp(exe, emus[i].prefix, wcslen(emus[i].prefix))) continue;
+        wchar_t key[96];
+        swprintf(key, 96, L"EmuTip_%ls", emus[i].prefix);
+        if (reg_get(key, 0)) return;
+        reg_set(key, 1);
+        wchar_t msg[256];
+        swprintf(msg, 256, L"In %ls's controller settings, pick \"Xbox 360 Controller\" (or XInput), "
+                           L"not \"Steam Controller\". Picking both gives double input.", emus[i].name);
+        balloon(L"Using an emulator?", msg);
+        applog("Emulator in front (%ls): showed the which-controller tip", emus[i].name);
+        return;
+    }
+}
+
 static void follow_foreground_profile(void)
 {
     static HWND last;
     HWND fg = GetForegroundWindow();
     if (!fg || fg == last) return;     /* checked every 300 ms: only look again when the window changes */
-    last = fg;
     DWORD pid = 0; GetWindowThreadProcessId(fg, &pid);
-    if (pid == GetCurrentProcessId()) return;
+    if (pid == GetCurrentProcessId()) { last = fg; return; }
     wchar_t exe[64] = L"";
-    if (!window_exe(fg, exe, 64)) return;
+    if (!window_exe(fg, exe, 64)) return;   /* e.g. a Store app whose game window isn't there yet: try again next tick */
+    last = fg;
     note_recent(exe, fg);
+    emulator_tip(exe);
     if (mapping_auto_profile(exe)) {
         wchar_t name[64];
         mapping_profile_name(mapping_profile(), name, 64);
@@ -782,6 +812,33 @@ static void follow_foreground_profile(void)
         app_mapping_changed();
         ui_main_profile_changed();
     }
+}
+
+/* A Steam game whose launcher already closed has no Steam parent any more.
+   Steam still says a game is running (RunningAppID), and the exe sits in a
+   Steam library (...\steamapps\common\...). */
+static bool steam_running_this(DWORD pid)
+{
+    static DWORD path_pid;
+    static bool in_library;
+    if (pid != path_pid) {
+        path_pid = pid;
+        in_library = false;
+        HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (ph) {
+            wchar_t path[MAX_PATH]; DWORD len = MAX_PATH;
+            if (QueryFullProcessImageNameW(ph, 0, path, &len)) {
+                for (wchar_t *c = path; *c; c++) if (*c >= L'A' && *c <= L'Z') *c += 32;
+                in_library = wcsstr(path, L"\\steamapps\\common\\") != NULL;
+            }
+            CloseHandle(ph);
+        }
+    }
+    if (!in_library) return false;
+    DWORD app = 0, sz = sizeof(app);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"RunningAppID", RRF_RT_REG_DWORD, NULL, &app, &sz) != ERROR_SUCCESS)
+        return false;
+    return app != 0;
 }
 
 static bool foreground_is_steam_game(void)
@@ -793,7 +850,7 @@ static bool foreground_is_steam_game(void)
     if (!fg) return false;
     GetWindowThreadProcessId(fg, &pid);
     if (!pid) return false;
-    if (pid == cached_pid) return cached_result;
+    if (pid == cached_pid) return cached_result || steam_running_this(pid);
 
     bool result = false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -815,7 +872,7 @@ static bool foreground_is_steam_game(void)
     }
     cached_pid = pid;
     cached_result = result;
-    return result;
+    return result || steam_running_this(pid);
 }
 
 static void check_conflicts(void)
@@ -1168,6 +1225,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     tray_update();
     updater_cleanup_old_files();
     refresh_icons_once();
+    {   /* self-updates skip the installer: keep "Installed apps" showing the real version */
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SCJustWorks", 0,
+                          KEY_QUERY_VALUE | KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            wchar_t cur[32] = L""; DWORD sz = sizeof(cur);
+            if (RegQueryValueExW(k, L"DisplayVersion", NULL, NULL, (BYTE *)cur, &sz) != ERROR_SUCCESS || wcscmp(cur, APP_VERSION_STR_W))
+                RegSetValueExW(k, L"DisplayVersion", 0, REG_SZ, (const BYTE *)APP_VERSION_STR_W, (DWORD)((wcslen(APP_VERSION_STR_W) + 1) * sizeof(wchar_t)));
+            RegCloseKey(k);
+        }
+    }
     updater_start(g_hwnd);
     if (wcsstr(cmdline, L"--updated")) {
         wchar_t msg[128];
