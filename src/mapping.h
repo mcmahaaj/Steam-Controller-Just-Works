@@ -94,6 +94,7 @@ typedef struct {
    just pressed (or -1), so the mapping window can jump to it. */
 int  mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet, bool game);
 void mapping_release_all(Pad *p);
+void mapping_release_keys(void);   /* lets go of everything we hold */
 
 /* Live view for the main window's input tester. */
 typedef struct {

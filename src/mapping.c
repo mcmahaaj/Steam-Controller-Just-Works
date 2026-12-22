@@ -489,6 +489,15 @@ void mapping_release_all(Pad *p)
     }
 }
 
+/* After the buttons or the profile changed, the per-button release above may
+   have looked up the NEW target. Let go of every key and mouse button we still
+   hold, whatever pressed it; buttons still held press their new action next frame. */
+void mapping_release_keys(void)
+{
+    for (int vk = 1; vk < 256; vk++) if (g_vk_ref[vk] > 0) { g_vk_ref[vk] = 0; send_vk((BYTE)vk, false); }
+    for (int b = 0; b < 5; b++) if (g_mouse_ref[b] > 0) { g_mouse_ref[b] = 1; mouse_button(b, false); }
+}
+
 /* ------------------------------------------------------------------- apply */
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
