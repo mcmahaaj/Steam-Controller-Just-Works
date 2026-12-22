@@ -18,7 +18,7 @@ $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno
 $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -municode -c src/updater.c -o "$OUT/updater.o"
 $CXX -municode -mwindows -static -static-libgcc -static-libstdc++ -o "$OUT/SCJustWorks.exe" \
      "$OUT/main.o" "$OUT/mapping.o" "$OUT/ui_main.o" "$OUT/updater.o" "$OUT/vigem.o" "$OUT/app.res.o" \
-     third_party/SDL3/lib/libSDL3.dll.a -lsetupapi -lwinmm -lshell32 -luser32 -ladvapi32 -lwinhttp -lgdiplus -ldwmapi -lole32 -luuid -lbcrypt
+     third_party/SDL3/lib/libSDL3.dll.a -lsetupapi -lwinmm -lshell32 -luser32 -ladvapi32 -lwinhttp -lgdiplus -ldwmapi -lole32 -luuid -lbcrypt -lcomdlg32
 x86_64-w64-mingw32-strip "$OUT/SCJustWorks.exe"
 cp third_party/SDL3/bin/SDL3.dll "$OUT/"
 echo "built $OUT/SCJustWorks.exe"

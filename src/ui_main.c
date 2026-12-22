@@ -6,6 +6,7 @@
    The few clickable things are simple hit-tested rectangles. */
 #define WIN32_LEAN_AND_MEAN
 #include "mapping.h"
+#include <commdlg.h>
 #include "resource.h"
 #include "version.h"
 #include <stdio.h>
@@ -23,7 +24,8 @@
 /* clickable things */
 enum { HIT_NONE, HIT_SEG0, HIT_SEG1, HIT_SEG2, HIT_RUMBLE, HIT_MAPPING, HIT_AUTOSTART, HIT_UPDATES,
        HIT_PART, HIT_TAB, HIT_CHIP, HIT_SUB, HIT_PICK, HIT_CAPTURE, HIT_SHEET_DONE, HIT_SHEET_RESET, HIT_SHEET_RESETALL,
-       HIT_RESET_ASK, HIT_RESET_YES, HIT_RESET_NO, HIT_TURN_OFF, HIT_AUTOOFF };
+       HIT_RESET_ASK, HIT_RESET_YES, HIT_RESET_NO, HIT_TURN_OFF, HIT_AUTOOFF,
+       HIT_PROFILE, HIT_ADDGAME, HIT_APP, HIT_BROWSE, HIT_ADD_BACK, HIT_PROF_REMOVE, HIT_SPEED, HIT_DZ };
 #define KEY(id, arg) (((id) << 12) | ((arg) & 0xFFF))   /* one int per clickable thing */
 
 typedef struct { int key; float x, y, w, h; } Hit;
@@ -44,7 +46,7 @@ static ULONGLONG g_rumble_flash;
 static ULONGLONG g_check_clicked;     /* keep "Checking..." up for a moment so people see it happen */
 static int       g_upd_phase, g_upd_progress;
 static int       g_auto_off;
-static int       g_confirm_reset;      /* 0 no, 1 = asking from the main screen, 2 = asking in the buttons panel */      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
+static int       g_confirm_reset;      /* 0 no, 1 = asking from the main screen, 2 = asking in the buttons panel, 3 = remove a game */      /* when "Test rumble" was pressed, for a short "Bzzzt!" */
 
 /* ------------------------------------------------------------------ palette (ARGB) */
 
@@ -610,7 +612,7 @@ static void draw_update_area(float x, float y, float w, float h)
 }
 
 /* "Are you sure?" for resetting everything: a sentence and two buttons, in place */
-static void confirm_bar(float x, float y, const wchar_t *question)
+static void confirm_bar2(float x, float y, const wchar_t *question, const wchar_t *yes)
 {
     float qw = text_width(question, f_body);
     text(x, y, qw + 4, 30, question, f_body, C_TEXT, AL_LEFT);
@@ -623,8 +625,9 @@ static void confirm_bar(float x, float y, const wchar_t *question)
     fill_path_vgrad(p, y, y + 30, hov ? A(255, 0xFF6B6F) : A(255, 0xF0525A), A(255, 0xC93A42));
     stroke_path(p, A(255, 0xFF8A8E), 1.0f);
     GdipDeletePath(p);
-    text(bx, y, 130, 30, L"Yes, reset all", f_body, C_WHITE, AL_CENTER);
+    text(bx, y, 130, 30, yes, f_body, C_WHITE, AL_CENTER);
 }
+static void confirm_bar(float x, float y, const wchar_t *q) { confirm_bar2(x, y, q, L"Yes, reset all"); }
 
 static void draw_settings(float y)
 {
@@ -728,6 +731,37 @@ enum { TAB_XBOX, TAB_MOUSE, TAB_KEYS, TAB_SHORTCUTS, TAB_COUNT };
 
 static bool g_sheet;          /* the remap panel is open */
 static int  g_sel = -1;       /* source being edited, -1 = "pick a button" */
+static bool g_adding;         /* "Add a game" picker is showing */
+#define MAX_PROF 12
+static wchar_t g_prof_exe[MAX_PROF][64], g_prof_name[MAX_PROF][64];
+static int     g_num_prof;
+#define MAX_APPS 10
+static wchar_t g_app_exe[MAX_APPS][64], g_app_title[MAX_APPS][64];
+static int     g_num_apps;
+
+static void refresh_profiles(void)
+{
+    g_num_prof = mapping_list_profiles(g_prof_exe, MAX_PROF);
+    for (int i = 0; i < g_num_prof; i++) mapping_profile_name(g_prof_exe[i], g_prof_name[i], 64);
+}
+
+static void cur_profile_name(wchar_t *out, size_t n) { mapping_profile_name(mapping_profile(), out, n); }
+
+static void refresh_apps(void)
+{
+    wchar_t exe[MAX_APPS + MAX_PROF][64], title[MAX_APPS + MAX_PROF][64];
+    int n = app_recent_apps(exe, title, MAX_APPS + MAX_PROF);
+    g_num_apps = 0;
+    for (int i = 0; i < n && g_num_apps < MAX_APPS; i++) {
+        bool have = false;
+        for (int k = 0; k < g_num_prof; k++) if (!_wcsicmp(g_prof_exe[k], exe[i])) have = true;
+        if (have) continue;
+        wcscpy(g_app_exe[g_num_apps], exe[i]);
+        wcscpy(g_app_title[g_num_apps], title[i]);
+        if (wcslen(g_app_title[g_num_apps]) > 34) wcscpy(g_app_title[g_num_apps] + 32, L"\x2026");
+        g_num_apps++;
+    }
+}
 static int  g_tab;
 static bool g_capture;        /* waiting for a keyboard key */
 static bool g_key_unknown;
@@ -811,7 +845,8 @@ static void assign(int s, int target)
 
 static void open_sheet(int s)
 {
-    g_sheet = true; g_sel = s; g_capture = false; g_key_unknown = false;
+    g_sheet = true; g_sel = s; g_capture = false; g_key_unknown = false; g_adding = false;
+    refresh_profiles();
     if (s >= 0) {
         int tb = tab_of(mapping_target(s));
         if (tb >= 0) g_tab = tb;
@@ -871,24 +906,64 @@ static void draw_sheet(float y)
 
     /* header */
     ui_button(HIT_SHEET_DONE, x1 - 80, y + 14, 80, 30, L"Done", true);
+    wchar_t pname[64]; cur_profile_name(pname, 64);
+    bool game = mapping_profile()[0] != 0;
+    if (g_sel < 0 && g_adding) {
+        text(x0, y + 12, 500, 22, L"Add a game", f_title, C_TEXT, AL_LEFT);
+        text(x0, y + 36, 600, 20, L"Pick your game. Not in the list? Start it, come back here, and it will be.", f_small, C_TEXT2, AL_LEFT);
+        Flow f = { x0, x0, y + 70, x1 };
+        for (int i = 0; i < g_num_apps; i++) flow_chip(&f, HIT_APP, i, g_app_title[i], false, 0);
+        if (!g_num_apps) { text(x0, f.y, 560, 28, L"Nothing running yet.", f_small, C_DIM, AL_LEFT); f.x = x0 + 150; }
+        flow_chip(&f, HIT_BROWSE, 0, L"Find the game's .exe\x2026", false, 0);
+        ui_button(HIT_ADD_BACK, x0, y + H - 46, 90, 32, L"Back", false);
+        return;
+    }
     if (g_sel < 0) {
         text(x0, y + 12, 500, 22, L"Change a button", f_title, C_TEXT, AL_LEFT);
         text(x0, y + 36, 560, 20, L"Click any part of the controller above, or press it on your controller.", f_small, C_TEXT2, AL_LEFT);
+
+        /* which game these buttons are for */
+        text(x0, y + 66, 90, 28, L"Buttons for", f_small, C_DIM, AL_LEFT);
+        Flow f = { x0 + 86, x0 + 86, y + 66, x1 };
+        flow_chip(&f, HIT_PROFILE, 0, L"All games", !game, 0);
+        for (int i = 0; i < g_num_prof; i++)
+            flow_chip(&f, HIT_PROFILE, i + 1, g_prof_name[i], !_wcsicmp(g_prof_exe[i], mapping_profile()), 0);
+        flow_chip(&f, HIT_ADDGAME, 0, L"+  Add a game", false, 0);
+        float hy = f.y + 34;
+        wchar_t hint[160];
+        if (game) swprintf(hint, 160, L"These switch on by themselves whenever %ls is in front.", pname);
+        else wcscpy(hint, g_num_prof ? L"Used for every game that doesn't have its own buttons."
+                                     : L"Want different buttons in one game? Add it, and they switch on by themselves.");
+        text(x0, hy, x1 - x0, 20, hint, f_small, C_TEXT2, AL_LEFT);
+
         bool any = false;
         for (int s = 0; s < g_num_sources; s++) if (remapped(s)) any = true;
-        float ry = y + 80;
+        float ry = hy + 28;
         if (any) {
-            text(x0, ry, 400, 20, L"Changed so far (blue dots):", f_small, C_DIM, AL_LEFT);
-            Flow f = { x0, x0, ry + 24, x1 };
+            const wchar_t *lab = L"Changed:";
+            float lw = text_width(lab, f_small) + 10;
+            text(x0, ry, lw, 28, lab, f_small, C_DIM, AL_LEFT);
+            Flow f2 = { x0, x0 + lw, ry, x1 };
             wchar_t b1[64], b2[160];
             for (int s = 0; s < g_num_sources; s++) if (remapped(s)) {
                 swprintf(b2, 160, L"%ls \x2192 %ls", g_sources[s].label, short_label(mapping_target(s), b1, 64));
-                flow_chip(&f, HIT_PICK, s, b2, false, 0);
+                if (f2.y + 28 > y + H - 52) break;   /* no room: the blue dots still show the rest */
+                flow_chip(&f2, HIT_PICK, s, b2, false, 0);
             }
-            if (g_confirm_reset == 2) confirm_bar(x0, y + H - 46, L"Reset every button to its default?");
-            else ui_button(HIT_SHEET_RESETALL, x0, y + H - 46, 190, 32, L"Reset all buttons to default", false);
         } else {
-            text(x0, ry, 600, 20, L"Everything is on its default right now.", f_small, C_DIM, AL_LEFT);
+            text(x0, ry, 600, 28, L"Everything here is on its default right now.", f_small, C_DIM, AL_LEFT);
+        }
+        float by = y + H - 46;
+        if (g_confirm_reset == 2) {
+            wchar_t q[120]; swprintf(q, 120, L"Reset every button for %ls to default?", pname);
+            confirm_bar(x0, by, q);
+        } else if (g_confirm_reset == 3) {
+            wchar_t q[120]; swprintf(q, 120, L"Remove %ls's own buttons?", pname);
+            confirm_bar2(x0, by, q, L"Yes, remove");
+        } else {
+            float bx = x0;
+            if (any) { ui_button(HIT_SHEET_RESETALL, bx, by, 190, 32, L"Reset all buttons to default", false); bx += 200; }
+            if (game) ui_button(HIT_PROF_REMOVE, bx, by, 150, 32, L"Remove this game", false);
         }
         return;
     }
@@ -904,7 +979,8 @@ static void draw_sheet(float y)
     if (paren && pt && pt->pair) *paren = 0;
     text(x0, y + 10, 330, 26, title, f_title, C_TEXT, AL_LEFT);
     wchar_t now[160];
-    swprintf(now, 160, L"Does: %ls%ls", short_label(mapping_target(s), b1, 64), remapped(s) ? L"" : L"  (default)");
+    swprintf(now, 160, L"Does: %ls%ls%ls%ls", short_label(mapping_target(s), b1, 64), remapped(s) ? L"" : L"  (default)",
+             game ? L"   \x00B7   in " : L"", game ? pname : L"");
     text(x0, y + 36, 420, 20, now, f_small, C_ACCENT_HI, AL_LEFT);
 
     /* stick / trackpad: choose between moving it and clicking it */
@@ -933,6 +1009,22 @@ static void draw_sheet(float y)
         Flow f = { x0, x0, cy, x1 };
         for (int i = 0; i < n; i++) flow_chip(&f, HIT_CHIP, i, short_label(&t[i], b1, 64), g_map[s] == i, 0);
         text(x0, y + H - 30, x1 - x0, 20, L"\"Smart\" acts like a mouse on the desktop and like a controller in fullscreen games.", f_small, C_DIM, AL_LEFT);
+        /* tuning, right where it matters */
+        TType tt = mapping_target(s)->type;
+        float ry = y + H - 66, rx = x0;
+        if (tt == TT_MOUSEMOVE || tt == TT_AUTO_MOUSE_RSTICK) {
+            static const wchar_t *sp[] = { L"Slow", L"Normal", L"Fast" };
+            text(rx, ry, 100, 28, L"Pointer speed", f_small, C_TEXT2, AL_LEFT);
+            rx += 100;
+            for (int i = 0; i < 3; i++) rx += chip(HIT_SPEED, i, rx, ry, sp[i], g_pointer_speed == i, 64) + 6;
+            rx += 24;
+        }
+        if (g_sources[s].kind == SK_STICK) {
+            static const wchar_t *dz[] = { L"Off", L"Small", L"Big" };
+            text(rx, ry, 70, 28, L"Drift fix", f_small, C_TEXT2, AL_LEFT);
+            rx += 70;
+            for (int i = 0; i < 3; i++) rx += chip(HIT_DZ, i, rx, ry, dz[i], g_stick_dz == i, 56) + 6;
+        }
         return;
     }
 
@@ -1101,7 +1193,7 @@ static void activate(int key)
     bool checking = false;
     int id = key >> 12, arg = key & 0xFFF;
     if (id != HIT_CAPTURE) { g_capture = false; g_key_unknown = false; }
-    if (id != HIT_RESET_YES && id != HIT_RESET_NO && id != HIT_RESET_ASK && id != HIT_SHEET_RESETALL) g_confirm_reset = 0;
+    if (id != HIT_RESET_YES && id != HIT_RESET_NO && id != HIT_RESET_ASK && id != HIT_SHEET_RESETALL && id != HIT_PROF_REMOVE) g_confirm_reset = 0;
     switch (id) {
     case HIT_PART: {
         const Part *pt = &PARTS[arg];
@@ -1120,7 +1212,54 @@ static void activate(int key)
     case HIT_TURN_OFF:       app_turn_off_controller(); break;
     case HIT_AUTOOFF:        app_set_auto_off(arg); break;
     case HIT_RESET_NO:       g_confirm_reset = 0; break;
+    case HIT_PROFILE:
+        mapping_use_profile(arg == 0 || arg > g_num_prof ? L"" : g_prof_exe[arg - 1]);
+        app_mapping_changed();
+        break;
+    case HIT_ADDGAME:  g_adding = true; refresh_apps(); break;
+    case HIT_ADD_BACK: g_adding = false; break;
+    case HIT_APP:
+        if (arg < g_num_apps) {
+            mapping_add_profile(g_app_exe[arg], g_app_title[arg]);
+            app_mapping_changed();
+        }
+        g_adding = false; refresh_profiles();
+        break;
+    case HIT_BROWSE: {
+        wchar_t file[MAX_PATH] = L"";
+        OPENFILENAMEW of = { sizeof(of) };
+        of.hwndOwner = g_win;
+        of.lpstrFilter = L"Games (*.exe)\0*.exe\0";
+        of.lpstrFile = file; of.nMaxFile = MAX_PATH;
+        of.lpstrTitle = L"Find your game's .exe";
+        of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&of)) {
+            wchar_t name[64];
+            const wchar_t *b = wcsrchr(file, L'\\'); b = b ? b + 1 : file;
+            wcsncpy(name, b, 63); name[63] = 0;
+            wchar_t *dot = wcsrchr(name, L'.'); if (dot) *dot = 0;
+            mapping_add_profile(b, name);
+            app_mapping_changed();
+            g_adding = false; refresh_profiles();
+        }
+        break;
+    }
+    case HIT_PROF_REMOVE: g_confirm_reset = 3; break;
+    case HIT_SPEED: g_pointer_speed = arg; mapping_save(); break;
+    case HIT_DZ:    g_stick_dz = arg; mapping_save(); break;
     case HIT_RESET_YES:
+        if (g_confirm_reset == 3) {
+            mapping_delete_profile(mapping_profile());
+            app_mapping_changed(); refresh_profiles();
+            g_confirm_reset = 0;
+            break;
+        }
+        if (g_confirm_reset == 1) {           /* everything: every game's buttons too */
+            refresh_profiles();
+            for (int i = 0; i < g_num_prof; i++) mapping_delete_profile(g_prof_exe[i]);
+            mapping_use_profile(L"");
+            refresh_profiles();
+        }
         mapping_reset(); mapping_save(); app_mapping_changed();
         if (g_confirm_reset == 1) {           /* from the main screen: every setting, not just buttons */
             app_set_pad_mode(0);
@@ -1218,7 +1357,8 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
-            if (g_sheet) { g_sheet = false; InvalidateRect(h, NULL, FALSE); }
+            if (g_adding) { g_adding = false; InvalidateRect(h, NULL, FALSE); }
+            else if (g_sheet) { g_sheet = false; InvalidateRect(h, NULL, FALSE); }
             else DestroyWindow(h);
             return 0;
         }
@@ -1330,5 +1470,11 @@ void ui_main_focus_source(int s)
         if (g_sel != s) { open_sheet(s); InvalidateRect(g_win, NULL, FALSE); }
     }
 }
+void ui_main_profile_changed(void)
+{
+    refresh_profiles();
+    if (g_win) InvalidateRect(g_win, NULL, FALSE);
+}
+
 /* No dialog controls any more; Esc is handled in WM_KEYDOWN. */
 bool ui_main_dialog_message(MSG *msg) { (void)msg; return false; }

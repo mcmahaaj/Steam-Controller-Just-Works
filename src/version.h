@@ -2,10 +2,10 @@
 /* Bump these together and push to main: GitHub Actions releases vMAJOR.MINOR.PATCH. */
 #define APP_VERSION_MAJOR 1
 #define APP_VERSION_MINOR 3
-#define APP_VERSION_PATCH 13
-#define APP_VERSION_STR   "1.3.13"
-#define APP_VERSION_STR_W L"1.3.13"
-#define APP_VERSION_RC    1,3,13,0
+#define APP_VERSION_PATCH 14
+#define APP_VERSION_STR   "1.3.14"
+#define APP_VERSION_STR_W L"1.3.14"
+#define APP_VERSION_RC    1,3,14,0
 
 /* Where updates come from (public GitHub releases). */
 #define UPDATE_OWNER L"mcmahaaj"

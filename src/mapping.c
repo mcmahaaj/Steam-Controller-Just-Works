@@ -182,14 +182,54 @@ static int find_target(int src, const char *id)
     return -1;
 }
 
-static void ini_path(wchar_t *out)
+/* ---------------------------------------------------------------- profiles
+   "All games" lives in mapping.ini. Each game gets profiles\<exe>.ini with the
+   same [mapping] keys plus [profile] name= and [options]. The profile in use
+   follows the window in front (main.c calls mapping_auto_profile). */
+
+int g_pointer_speed = 1;   /* 0 slow, 1 normal, 2 fast */
+int g_stick_dz = 0;        /* 0 off, 1 small, 2 big (stick drift fix) */
+
+static wchar_t g_profile[64];        /* exe, lowercase; "" = All games */
+
+static void app_dir(wchar_t *out)
 {
     wchar_t base[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
     if (!n || n >= MAX_PATH) GetTempPathW(MAX_PATH, base);
     swprintf(out, MAX_PATH, L"%ls\\SCJustWorks", base);
     CreateDirectoryW(out, NULL);
-    wcscat(out, L"\\mapping.ini");
+}
+
+static void profile_path(const wchar_t *exe, wchar_t *out)
+{
+    app_dir(out);
+    if (!exe || !exe[0]) { wcscat(out, L"\\mapping.ini"); return; }
+    wcscat(out, L"\\profiles");
+    CreateDirectoryW(out, NULL);
+    size_t k = wcslen(out);
+    swprintf(out + k, MAX_PATH - k, L"\\%ls.ini", exe);
+}
+
+static void norm_exe(const wchar_t *in, wchar_t *out, size_t n)
+{
+    const wchar_t *b = in;
+    for (const wchar_t *q = in; *q; q++) if (*q == L'\\' || *q == L'/') b = q + 1;
+    size_t i = 0;
+    for (; b[i] && i < n - 1; i++) {
+        wchar_t c = b[i];
+        if (c >= L'A' && c <= L'Z') c += 32;
+        if (wcschr(L":*?\"<>|", c)) c = L'_';
+        out[i] = c;
+    }
+    out[i] = 0;
+}
+
+static bool profile_exists(const wchar_t *exe)
+{
+    if (!exe[0]) return true;
+    wchar_t path[MAX_PATH]; profile_path(exe, path);
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
 void mapping_reset(void)
@@ -198,12 +238,12 @@ void mapping_reset(void)
         int i = find_target(s, g_sources[s].def);
         g_map[s] = i < 0 ? 0 : i;
     }
+    g_pointer_speed = 1;
+    g_stick_dz = 0;
 }
 
-void mapping_load(void)
+static void load_from(const wchar_t *path)
 {
-    wchar_t path[MAX_PATH];
-    ini_path(path);
     mapping_reset();
     for (int s = 0; s < g_num_sources; s++) {
         char val[64];
@@ -216,18 +256,110 @@ void mapping_load(void)
             if (i >= 0) g_map[s] = i;
         }
     }
+    int v = GetPrivateProfileIntW(L"options", L"PointerSpeed", 1, path);
+    g_pointer_speed = v < 0 || v > 2 ? 1 : v;
+    v = GetPrivateProfileIntW(L"options", L"StickDriftFix", 0, path);
+    g_stick_dz = v < 0 || v > 2 ? 0 : v;
 }
 
-void mapping_save(void)
+static void save_to(const wchar_t *path)
 {
-    wchar_t path[MAX_PATH];
-    ini_path(path);
     for (int s = 0; s < g_num_sources; s++) {
         wchar_t wkey[32], wval[64];
         MultiByteToWideChar(CP_UTF8, 0, g_sources[s].id, -1, wkey, 32);
         MultiByteToWideChar(CP_UTF8, 0, mapping_target(s)->id, -1, wval, 64);
         WritePrivateProfileStringW(L"mapping", wkey, wval, path);
     }
+    wchar_t b[8];
+    swprintf(b, 8, L"%d", g_pointer_speed); WritePrivateProfileStringW(L"options", L"PointerSpeed", b, path);
+    swprintf(b, 8, L"%d", g_stick_dz);      WritePrivateProfileStringW(L"options", L"StickDriftFix", b, path);
+}
+
+void mapping_load(void)
+{
+    wchar_t path[MAX_PATH];
+    profile_path(g_profile, path);
+    load_from(path);
+}
+
+void mapping_save(void)
+{
+    wchar_t path[MAX_PATH];
+    profile_path(g_profile, path);
+    save_to(path);
+}
+
+const wchar_t *mapping_profile(void) { return g_profile; }
+
+void mapping_profile_name(const wchar_t *exe, wchar_t *out, size_t n)
+{
+    if (!exe || !exe[0]) { wcsncpy(out, L"All games", n - 1); out[n - 1] = 0; return; }
+    wchar_t path[MAX_PATH]; profile_path(exe, path);
+    GetPrivateProfileStringW(L"profile", L"name", L"", out, (DWORD)n, path);
+    if (!out[0]) {
+        wcsncpy(out, exe, n - 1); out[n - 1] = 0;
+        wchar_t *dot = wcsrchr(out, L'.');
+        if (dot && !_wcsicmp(dot, L".exe")) *dot = 0;
+    }
+}
+
+bool mapping_use_profile(const wchar_t *exe)
+{
+    wchar_t e[64] = L"";
+    if (exe && exe[0]) norm_exe(exe, e, 64);
+    if (!profile_exists(e)) e[0] = 0;
+    if (!wcscmp(e, g_profile)) return false;
+    wcscpy(g_profile, e);
+    mapping_load();
+    return true;
+}
+
+bool mapping_auto_profile(const wchar_t *exe)
+{
+    wchar_t e[64] = L"";
+    if (exe && exe[0]) norm_exe(exe, e, 64);
+    return mapping_use_profile(profile_exists(e) ? e : L"");
+}
+
+int mapping_list_profiles(wchar_t (*out)[64], int max)
+{
+    wchar_t pat[MAX_PATH]; app_dir(pat);
+    wcscat(pat, L"\\profiles\\*.ini");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    int n = 0;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        size_t k = wcslen(fd.cFileName);
+        if (k < 5 || k - 4 >= 64 || n >= max) continue;
+        wcsncpy(out[n], fd.cFileName, k - 4); out[n][k - 4] = 0;
+        n++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+void mapping_add_profile(const wchar_t *exe, const wchar_t *name)
+{
+    wchar_t e[64]; norm_exe(exe, e, 64);
+    if (!e[0]) return;
+    wchar_t path[MAX_PATH]; profile_path(e, path);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        /* starts as a copy of whatever is being edited right now */
+        save_to(path);
+        if (name && name[0]) WritePrivateProfileStringW(L"profile", L"name", name, path);
+    }
+    wcscpy(g_profile, e);
+    mapping_load();
+}
+
+void mapping_delete_profile(const wchar_t *exe)
+{
+    wchar_t e[64]; norm_exe(exe, e, 64);
+    if (!e[0]) return;
+    wchar_t path[MAX_PATH]; profile_path(e, path);
+    DeleteFileW(path);
+    if (!wcscmp(e, g_profile)) { g_profile[0] = 0; mapping_load(); }
 }
 
 /* ------------------------------------------------------------- key output */
@@ -370,6 +502,11 @@ static bool read_vector(SDL_Gamepad *g, int s, float *x, float *y, bool *touch, 
         *x = SDL_GetGamepadAxis(g, (SDL_GamepadAxis)src->sdl) / 32767.0f;
         *y = SDL_GetGamepadAxis(g, (SDL_GamepadAxis)(src->sdl + 1)) / 32767.0f;
         *x = clampf(*x, -1, 1); *y = clampf(*y, -1, 1);
+        if (g_stick_dz) {   /* drift fix: ignore small movements, keep full range */
+            float dz = g_stick_dz == 1 ? 0.08f : 0.16f, m = sqrtf(*x * *x + *y * *y);
+            float k = m <= dz ? 0.0f : (m >= 1.0f ? 1.0f : (m - dz) / (1.0f - dz)) / m;
+            *x *= k; *y *= k;
+        }
         return true;
     }
     bool down = false; float fx = 0, fy = 0, pr = 0;
@@ -391,6 +528,8 @@ int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet, bool game)
     ZeroMemory(r, sizeof(*r));
     if (quiet) { mapping_release_all(p); return -1; }
 
+    static const double speeds[3] = { 0.55, 1.0, 1.7 };
+    double ps = speeds[g_pointer_speed < 0 || g_pointer_speed > 2 ? 1 : g_pointer_speed];
     Uint64 now = SDL_GetTicks();
     double dt = p->last_tick ? (double)(now - p->last_tick) / 1000.0 : 0.0;
     if (dt > 0.05) dt = 0.05;
@@ -493,10 +632,10 @@ int mapping_apply(Pad *p, XUSB_REPORT *r, bool quiet, bool game)
                     double m = sqrt(dx * dx + dy * dy);
                     double accel = 1.0 + (m > 2.0 ? (m - 2.0) * 0.08 : 0.0);
                     if (accel > 3.0) accel = 3.0;
-                    a->ax += dx * accel; a->ay += dy * accel;
+                    a->ax += dx * accel * ps; a->ay += dy * accel * ps;
                 }
             } else if (mag > 0.12f) {
-                double speed = 1800.0 * pow((mag - 0.12) / 0.88, 2.0);   /* px per second at full tilt */
+                double speed = 1800.0 * ps * pow((mag - 0.12) / 0.88, 2.0);   /* px per second at full tilt */
                 a->ax += x / mag * speed * dt; a->ay += y / mag * speed * dt;
             }
             {
