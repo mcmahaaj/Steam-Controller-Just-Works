@@ -1,5 +1,7 @@
 # Code signing policy
 
+**Status: planned. Releases are not signed yet.** This is the policy that will apply once signing is set up.
+
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 ## What gets signed
